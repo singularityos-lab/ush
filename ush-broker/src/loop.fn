@@ -1,0 +1,249 @@
+package ush.broker
+
+import busservice
+import dbus
+import linux
+import std.text
+import ush.core
+
+methods Broker {
+    fn Serve(&self, listener i32, signals i32) void {
+        discard self.Poller.Watch(listener, 1)
+        discard self.Poller.Watch(signals, 3)
+        self.watchBus()
+        var running = true
+        while running {
+            self.drainBus()
+            const now = linux.MonotonicMicroseconds()
+            self.tick(now)
+            self.taskTick(now)
+            self.collectRuns(now)
+            self.collectOpened()
+            const ready = self.Poller.Wait(self.nextWake(linux.MonotonicMicroseconds())) else {
+                continue
+            }
+            if ready.TimedOut continue
+            if ready.Token == 1 {
+                self.accept(listener)
+                continue
+            }
+            if ready.Token == 2 {
+                self.readBus()
+                continue
+            }
+            if ready.Token == 3 {
+                running = self.signalled(signals)
+                continue
+            }
+            const descriptor = i32.From(ready.Token - 16) else {
+                continue
+            }
+            if self.jobOutput(descriptor) continue
+            if self.taskOutput(descriptor) continue
+            if self.cpakOutput(descriptor) continue
+            self.clientInput(descriptor)
+        }
+    }
+
+    fn watchBus(&self) void {
+        const taken = replace self.Link with .None
+        match taken {
+            Some(bus): {
+                discard self.Poller.Watch(bus.Descriptor(), 2)
+                self.Link = .Some(bus)
+            }
+            None: {}
+        }
+    }
+
+    fn readBus(&self) void {
+        const taken = replace self.Link with .None
+        var bus = match taken {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        const next = bus.Next()
+        match next {
+            Ok(message): {
+                self.Link = .Some(bus)
+                self.onBusMessage(message)
+            }
+            Err(error): {
+                Note("session bus closed, management interface stopped")
+                discard self.Poller.Forget(bus.Descriptor())
+                bus.Close()
+            }
+        }
+    }
+
+    fn drainBus(&self) void {
+        var more = true
+        while more {
+            const taken = replace self.Link with .None
+            var bus = match taken {
+                Some(found): found
+                None: {
+                    return
+                }
+            }
+            if !bus.Pending() {
+                self.Link = .Some(bus)
+                return
+            }
+            const next = bus.Next()
+            self.Link = .Some(bus)
+            match next {
+                Ok(message): self.onBusMessage(message)
+                Err(error): {
+                    more = false
+                }
+            }
+        }
+    }
+
+    fn signalled(&self, signals i32) bool {
+        var keep = true
+        while true {
+            const arrived = linux.NextSignal(signals) else {
+                break
+            }
+            if arrived.Number == 0 break
+            if arrived.Number == 2 || arrived.Number == 15 {
+                Note("shutting down")
+                keep = false
+            }
+        }
+        keep
+    }
+
+    fn accept(&self, listener i32) void {
+        const accepted = linux.Accept(listener) else {
+            return
+        }
+        match self.Poller.Watch(accepted.Descriptor, TokenOf(accepted.Descriptor)) {
+            Ok: {}
+            Err(error): {
+                linux.CloseDescriptor(accepted.Descriptor)
+                return
+            }
+        }
+        self.Clients.Enqueue(Client {
+            Descriptor = accepted.Descriptor
+            Buffer = ""
+            Peer = accepted.Peer
+        })
+    }
+
+    fn clientInput(&self, descriptor i32) void {
+        var count = self.Clients.Len()
+        while count > 0 {
+            count -= 1
+            var client = match self.Clients.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if client.Descriptor != descriptor {
+                self.Clients.Enqueue($client)
+                continue
+            }
+            const chunk = linux.ReadSome(descriptor, 65536) else {
+                self.dropClient(descriptor)
+                continue
+            }
+            const piece = chunk.Text() else {
+                self.dropClient(descriptor)
+                continue
+            }
+            if text.ByteLen(piece) == 0 {
+                self.dropClient(descriptor)
+                continue
+            }
+            client.Buffer = client.Buffer + piece
+            if text.ByteLen(client.Buffer) > 65536 {
+                self.dropClient(descriptor)
+                continue
+            }
+            if !text.Contains(client.Buffer, "\n") {
+                self.Clients.Enqueue($client)
+                continue
+            }
+            discard self.Poller.Forget(descriptor)
+            const parsed = core.ParseRequestLine(client.Buffer)
+            match parsed {
+                Some(request): {
+                    if managementOnly().Contains(request.Method) {
+                        self.closeRun(descriptor, core.FailureResponse(
+                                "unknown method: " + request.Method))
+                        continue
+                    }
+                    self.Handle(request, Reply {
+                        Client = descriptor
+                        KeepOpen = false
+                        Serial = 0
+                        Sender = ""
+                        Member = ""
+                        NoReply = false
+                    }, client.Peer)
+                }
+                None: linux.CloseDescriptor(descriptor)
+            }
+        }
+    }
+
+    fn dropClient(&self, descriptor i32) void {
+        discard self.Poller.Forget(descriptor)
+        linux.CloseDescriptor(descriptor)
+    }
+
+    fn collectOpened(&self) void {
+        var count = self.Opened.Len()
+        while count > 0 {
+            count -= 1
+            const process = match self.Opened.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            const ended = linux.Collect(process) else {
+                continue
+            }
+            if ended.Process == 0 {
+                self.Opened.Enqueue($process)
+            }
+        }
+    }
+}
+
+fn ConnectSession() Option<own busservice.Bus> {
+    const address = core.Variable("DBUS_SESSION_BUS_ADDRESS")
+    const fallback = core.RuntimeDirectory() + "/bus"
+    const path = busservice.SocketPath(address, fallback)
+    const dialed = busservice.Dial(path)
+    var bus = match dialed {
+        Ok(found): found
+        Err(reason): {
+            Note("no session bus, management D-Bus interface disabled: " + reason)
+            return .None
+        }
+    }
+    const asked = bus.RequestName(ManagementName(), dbus.DoNotQueue())
+    const owner = match asked {
+        Ok(reply): match reply {
+            PrimaryOwner: true
+            _: false
+        }
+        Err(error): false
+    }
+    if !owner {
+        Note("management D-Bus name unavailable (already running?)")
+        bus.Close()
+        return .None
+    }
+    Note("host management D-Bus interface active")
+    .Some(bus)
+}

@@ -1,0 +1,208 @@
+package ush.broker
+
+import linux
+import std.bytes
+import std.format
+import std.text
+import texts
+import ush.core
+
+methods Broker {
+    fn finish(&self, job Job, raw String) void {
+        var count = self.Waiters.Len()
+        while count > 0 {
+            count -= 1
+            const waiter = match self.Waiters.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if waiter.Job != job.Id {
+                self.Waiters.Enqueue($waiter)
+                continue
+            }
+            self.complete(job, waiter, raw)
+        }
+    }
+
+    fn complete(&self, job Job, waiter Waiter, raw String) void {
+        const request = waiter.Request.Copy()
+        const method = text.Copy(request.Method)
+        const yes = raw == "allow"
+        if method == "RequestPermission" {
+            self.completePermission(job, waiter, raw)
+            return
+        }
+        if method == "SdbElevate" {
+            self.completeElevation(waiter, raw)
+            return
+        }
+        if method == "Cpak" {
+            self.completeCpak(waiter, yes)
+            return
+        }
+        if self.completeTrust(waiter, yes) return
+        if method == "ConfirmDelete" || method == "RequestDevShell" {
+            if method == "ConfirmDelete" {
+                Note("mass deletion by " + request.App + " in " + request.Resource + ": " + raw)
+            }
+            var response = core.EmptyResponse()
+            response.Trusted = yes
+            self.Answer(waiter.Reply, response)
+            return
+        }
+        if method == "SyncDevDirs" {
+            self.completeSync(waiter, yes)
+            return
+        }
+        self.Answer(waiter.Reply, core.FailureResponse("unknown method: " + method))
+    }
+
+    fn completeTrust(&self, waiter Waiter, yes bool) bool {
+        const request = waiter.Request.Copy()
+        const method = text.Copy(request.Method)
+        if method == "AllowApp" {
+            if !yes {
+                Note("app trust denied by user: " + request.App)
+                self.Answer(waiter.Reply, core.FailureResponse("trust not confirmed by user"))
+                return true
+            }
+            self.Policy.Set("app:" + request.App, "*", "allow")
+            Note("app trusted: " + request.App)
+            self.Answer(waiter.Reply, saved(self.save()))
+            return true
+        }
+        if method == "TrustDir" {
+            if !yes {
+                Note("dir trust denied by user: " + request.Resource)
+                self.Answer(waiter.Reply, core.FailureResponse("trust not confirmed by user"))
+                return true
+            }
+            var category = "devdir"
+            if request.Category == "devdir-dev" {
+                category = "devdir-dev"
+            }
+            self.Answer(waiter.Reply, failed(self.trustDirAs(request.Resource, category)))
+            return true
+        }
+        if method == "AllowLan" {
+            if !yes {
+                Note("local network sharing denied by user")
+                self.Answer(waiter.Reply,
+                    core.FailureResponse("local network sharing not confirmed by user"))
+                return true
+            }
+            self.Policy.Set("lan", "local-network", "allow")
+            Note("local network sharing allowed")
+            self.Answer(waiter.Reply, saved(self.save()))
+            return true
+        }
+        if method == "RevokePermission" {
+            if !yes {
+                self.Answer(waiter.Reply, core.FailureResponse("revoke not confirmed by user"))
+                return true
+            }
+            self.Policy.Remove(request.Category, request.Resource)
+            Note("permission revoked: " + request.Category + " " + request.Resource)
+            self.Answer(waiter.Reply, saved(self.save()))
+            return true
+        }
+        false
+    }
+
+    fn completePermission(&self, job Job, waiter Waiter, raw String) void {
+        const request = waiter.Request.Copy()
+        var entry = NewAuditEntry(request.Session, request.Category, request.Resource)
+        if waiter.Origin.Remote {
+            var decision = "deny"
+            if text.StartsWith(raw, "allow") {
+                decision = "allow"
+            }
+            entry.Decision = text.Copy(decision)
+            entry.Source = "remote_user_dialog"
+            entry.Origin = waiter.Origin.AuditValue()
+            entry.Reason = text.Copy(job.Dialog.Reason)
+            self.audit(entry)
+            self.Answer(waiter.Reply, decided(decision))
+            return
+        }
+        entry.Scope = text.Copy(waiter.Scope.Resource)
+        if request.Action == "follower" {
+            match self.Policy.Check(request.Category, request.Resource) {
+                Some(cached): {
+                    entry.Decision = text.Copy(cached)
+                    entry.Source = "inflight_policy_cache"
+                    self.audit(entry)
+                    self.Answer(waiter.Reply, decided(cached))
+                    return
+                }
+                None: {}
+            }
+            const decision = FinalForWaiters(raw)
+            entry.Decision = text.Copy(decision)
+            entry.Source = "inflight_dialog"
+            self.audit(entry)
+            self.Answer(waiter.Reply, decided(decision))
+            return
+        }
+        var decision = text.Copy(raw)
+        if raw == "allow_session" {
+            self.Policy.Set(request.Category, waiter.Scope.Resource, "allow")
+        }
+        if raw == "allow_always" {
+            self.Policy.Set(request.Category, waiter.Scope.Resource, "allow")
+            discard self.save()
+        }
+        if raw == "deny_always" {
+            self.Policy.Set(request.Category, waiter.Scope.Resource, "deny")
+            discard self.save()
+            decision = "deny"
+        }
+        entry.Decision = text.Copy(decision)
+        entry.Source = "user_dialog"
+        entry.Reason = text.Copy(job.Dialog.Reason)
+        self.audit(entry)
+        Note("user decision: " + decision)
+        self.Answer(waiter.Reply, decided(decision))
+    }
+
+    fn completeSync(&self, waiter Waiter, yes bool) void {
+        if !yes {
+            self.Answer(waiter.Reply, core.FailureResponse("sync not confirmed by user"))
+            return
+        }
+        const dirs = texts.Split(waiter.Request.Detail, 10)
+        var shared = 0
+        var index = 0
+        while index < dirs.Len() {
+            const dir = dirs.At(index)
+            index += 1
+            if dir == "" continue
+            match self.trustDirAs(dir, waiter.Request.Category) {
+                Ok: {
+                    shared += 1
+                }
+                Err(reason): {
+                    self.Answer(waiter.Reply, core.FailureResponse(reason))
+                    return
+                }
+            }
+        }
+        var response = core.EmptyResponse()
+        response.Ok = true
+        response.Message = format.I32(shared)
+        self.Answer(waiter.Reply, response)
+    }
+
+    fn Answer(&self, reply Reply, response core.BrokerResponse) void {
+        if reply.Client >= 0 {
+            discard linux.WriteAll(reply.Client, bytes.FromText(core.ResponseLine(response)))
+            if !reply.KeepOpen {
+                linux.CloseDescriptor(reply.Client)
+            }
+            return
+        }
+        self.answerBus(reply, response)
+    }
+}

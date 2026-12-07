@@ -81,14 +81,14 @@ fn LoadConfig() Result<Config, String> {
             return .Err(ConfigPath() + " must hold a JSON object")
         }
     }
-    configText(&root, "storage_dir", &config.StorageDir)
-    configText(&root, "broker_bus_name", &config.BrokerBusName)
-    configText(&root, "network_backend", &config.NetworkBackend)
-    configText(&root, "overlay_backend", &config.OverlayBackend)
-    configText(&root, "log_level", &config.LogLevel)
-    configText(&root, "permission_mode", &config.PermissionMode)
-    configFlag(&root, "enable_pid_namespace", &config.EnablePidNamespace)
-    configFlag(&root, "enable_net_namespace", &config.EnableNetNamespace)
+    JSONText(&root, "storage_dir", &config.StorageDir)
+    JSONText(&root, "broker_bus_name", &config.BrokerBusName)
+    JSONText(&root, "network_backend", &config.NetworkBackend)
+    JSONText(&root, "overlay_backend", &config.OverlayBackend)
+    JSONText(&root, "log_level", &config.LogLevel)
+    JSONText(&root, "permission_mode", &config.PermissionMode)
+    JSONFlag(&root, "enable_pid_namespace", &config.EnablePidNamespace)
+    JSONFlag(&root, "enable_net_namespace", &config.EnableNetNamespace)
     match root.Take("extra_bind_mounts") {
         Some(value): match value {
             Array(items): {
@@ -113,7 +113,7 @@ fn LoadConfig() Result<Config, String> {
     .Ok(config)
 }
 
-fn configText(&root json.Object, key String, &target String) void {
+fn JSONText(&root json.Object, key String, &target String) void {
     match root.Take(key) {
         Some(value): match value {
             Text(found): {
@@ -127,7 +127,7 @@ fn configText(&root json.Object, key String, &target String) void {
     }
 }
 
-fn configFlag(&root json.Object, key String, &target bool) void {
+fn JSONFlag(&root json.Object, key String, &target bool) void {
     match root.Take(key) {
         Some(value): match value {
             Bool(found): {

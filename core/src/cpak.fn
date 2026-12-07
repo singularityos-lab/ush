@@ -1,0 +1,99 @@
+package ush.core
+
+import std.text
+import texts
+
+fn cpakNameByte(code u64, first bool) bool {
+    const letter = (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+    const digit = code >= 48 && code <= 57
+    if first return letter || digit
+    letter || digit || code == 95 || code == 46 || code == 45
+}
+
+fn CpakName(value String) bool {
+    const size = text.ByteLen(value)
+    if size == 0 || size > 128 return false
+    var index u64 = 0
+    while index < size {
+        if !cpakNameByte(texts.ByteAt(value, index), index == 0) return false
+        index += 1
+    }
+    true
+}
+
+fn flatpakPart(value String, first bool) bool {
+    const size = text.ByteLen(value)
+    if size == 0 return false
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(value, index)
+        const letter = (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95
+        const digit = code >= 48 && code <= 57
+        if index == 0 && !letter return false
+        if !letter && !digit && !(code == 45 && !first) return false
+        index += 1
+    }
+    true
+}
+
+fn CpakFlatpakID(value String) bool {
+    if text.ByteLen(value) > 255 return false
+    const parts = texts.Split(value, 46)
+    if parts.Len() < 3 return false
+    var index = 0
+    while index < parts.Len() {
+        if !flatpakPart(parts.At(index), index == 0) return false
+        index += 1
+    }
+    true
+}
+
+fn cpakGitHub(value String) bool {
+    const prefix = "https://github.com/"
+    if !text.StartsWith(value, prefix) return false
+    const rest = text.Slice(value, text.ByteLen(prefix), text.ByteLen(value)) else {
+        return false
+    }
+    if text.Contains(rest, "?") || text.Contains(rest, "#") || text.Contains(rest, "%") {
+        return false
+    }
+    const parts = texts.Split(rest, 47)
+    parts.Len() == 2 && CpakName(parts.At(0)) && CpakName(parts.At(1))
+}
+
+fn CpakArguments(request CpakRequest) Result<texts.List, String> {
+    var arguments = texts.NewList()
+    const operation = text.Copy(request.Operation)
+    if operation == "doctor" || operation == "list" {
+        if request.Package == "" && !request.Flatpak {
+            arguments.Append(text.Copy(operation))
+            return .Ok(arguments)
+        }
+        return .Err("unsupported cpak operation or package")
+    }
+    const known = texts.Fields("install run update remove")
+    if !known.Contains(operation) return .Err("unsupported cpak operation or package")
+    if request.Flatpak {
+        if operation == "install" && CpakFlatpakID(request.Package) {
+            arguments.Append("install")
+            arguments.Append("--flatpak")
+            arguments.Append(text.Copy(request.Package))
+            return .Ok(arguments)
+        }
+        return .Err("unsupported cpak operation or package")
+    }
+    var valid = CpakName(request.Package)
+    const remote = text.StartsWith(request.Package, "https://github.com/")
+    if remote {
+        valid = cpakGitHub(request.Package)
+    }
+    if !valid || (operation == "install" && !remote) {
+        return .Err("unsupported cpak operation or package")
+    }
+    arguments.Append(text.Copy(operation))
+    arguments.Append(text.Copy(request.Package))
+    if operation == "update" {
+        arguments.Append("--non-interactive")
+    }
+    .Ok(arguments)
+}

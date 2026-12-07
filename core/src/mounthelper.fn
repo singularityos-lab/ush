@@ -1,0 +1,37 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.text
+import texts
+
+fn MountHelperSocket(runtimeDir String, session String) String {
+    runtimeDir + "/ush/mount-helper-" + session + ".sock"
+}
+
+fn NotifyMountHelpers(runtimeDir String, path String) void {
+    const folder = runtimeDir + "/ush"
+    const names = Names(folder)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if !text.StartsWith(name, "mount-helper-") || !text.EndsWith(name, ".sock") continue
+        const socket = folder + "/" + name
+        const connection = linux.ConnectLocal(socket, 3000) else error {
+            match error {
+                Other(code): {
+                    if code == 111 {
+                        discard linux.RemovePath(socket)
+                    }
+                }
+                _: {}
+            }
+            continue
+        }
+        const request = "{\"path\":" + texts.JSONText(path) + "}\n"
+        discard linux.WriteAll(connection, bytes.FromText(request))
+        discard linux.ReadSome(connection, 256)
+        linux.CloseDescriptor(connection)
+    }
+}

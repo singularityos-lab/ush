@@ -1,0 +1,49 @@
+package ush.broker
+
+import linux
+import std.format
+import std.text
+import std.time
+
+fn pad(value i64, width u64) String {
+    var shown = format.I64(value)
+    while text.ByteLen(shown) < width {
+        shown = "0" + shown
+    }
+    shown
+}
+
+fn nowLocal() linux.LocalTime {
+    const seconds = match i64.From(time.Now().Unix()) {
+        Ok(found): found
+        Err(problem): 0
+    }
+    match linux.LocalTimeOf(seconds) {
+        Ok(found): found
+        Err(problem): linux.LocalTime {
+            Year = 1970
+            Month = 1
+            Day = 1
+            Hour = 0
+            Minute = 0
+            Second = 0
+            Weekday = 4
+            Offset = 0
+        }
+    }
+}
+
+fn DayStamp(moment linux.LocalTime) String {
+    pad(moment.Year, 4) + "-" + pad(moment.Month, 2) + "-" + pad(moment.Day, 2)
+}
+
+fn TimeStamp(moment linux.LocalTime) String {
+    var offset = moment.Offset
+    var sign = "+"
+    if offset < 0 {
+        sign = "-"
+        offset = 0 - offset
+    }
+    DayStamp(moment) + "T" + pad(moment.Hour, 2) + ":" + pad(moment.Minute, 2) + ":" +
+        pad(moment.Second, 2) + sign + pad(offset / 3600, 2) + ":" + pad(offset % 3600 / 60, 2)
+}

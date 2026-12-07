@@ -1,0 +1,301 @@
+package ush.broker
+
+import linux
+import std.bytes
+import std.format
+import std.parse
+import std.text
+import texts
+import ush.core
+
+struct CpakRun {
+    Client i32
+    Stage i32
+    Process i32
+    Deadline u64
+    Command String
+}
+
+fn cpakEnvironment() String {
+    var kept = texts.NewList()
+    kept.Append("PATH=/usr/bin:/bin")
+    const names = texts.Fields(
+        "HOME USER LOGNAME XDG_RUNTIME_DIR XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME " +
+        "DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY XAUTHORITY LANG LC_ALL TMPDIR TMP TEMP"
+    )
+    const all = texts.Split(linux.Environment(), 0)
+    var index = 0
+    while index < all.Len() {
+        const entry = all.At(index)
+        index += 1
+        const name = texts.Cut(entry, "=")
+        if !name.Found || !names.Contains(name.Before) continue
+        kept.Append(text.Copy(entry))
+    }
+    core.ArgumentVector(kept)
+}
+
+fn streamDescriptor(descriptor i32) bool {
+    const facts = linux.DescriptorStatus(descriptor) else {
+        return false
+    }
+    const kind = facts.Mode & 61440
+    kind == 4096 || kind == 8192
+}
+
+fn cpakLine(code i32) String {
+    "{\"code\":" + format.I32(code) + "}\n"
+}
+
+methods Broker {
+    fn serveCpak(&self, request core.BrokerRequest, reply Reply, peer linux.Peer) void {
+        var held = reply.Copy()
+        held.KeepOpen = false
+        if !isOwner(peer) || ParseOrigin(request.Origin).Remote || !request.HasCpak {
+            self.Answer(held, core.FailureResponse("cpak: local owner credentials required"))
+            return
+        }
+        const checked = core.CpakArguments(request.Cpak)
+        const arguments = match checked {
+            Ok(found): found
+            Err(reason): {
+                self.Answer(held, core.FailureResponse(reason))
+                return
+            }
+        }
+        var reason = "Allow this confined process to use cpak on your host account?\n\n" +
+            texts.Join(arguments, " ") +
+            "\n\nThis uses your host applications and data, outside the ush overlay."
+        if request.Cpak.Operation == "install" {
+            reason = reason + "\nThe package and its dependencies may request access to your " +
+                "files, devices and host services. Only continue if you trust the publisher."
+        }
+        var waiting = request.Copy()
+        waiting.Detail = texts.Join(arguments, "\n")
+        held.KeepOpen = true
+        const job = self.open("", confirmDialog("cpak host access", reason))
+        self.wait(job, held, waiting, ParseOrigin(""), peer, core.SuggestScope("", ""))
+        self.advance(job)
+    }
+
+    fn completeCpak(&self, waiter Waiter, yes bool) void {
+        const command = texts.Split(waiter.Request.Detail, 10)
+        var entry = NewAuditEntry("", "cpak", texts.Join(command, " "))
+        entry.Decision = "deny"
+        if yes {
+            entry.Decision = "allow"
+        }
+        entry.Source = "user_dialog"
+        entry.Reason = "peer pid=" + format.I32(waiter.Peer.Process) + " uid=" +
+            format.U32(waiter.Peer.User)
+        self.audit(entry)
+        var reply = waiter.Reply.Copy()
+        reply.KeepOpen = false
+        if !yes {
+            self.Answer(reply, core.FailureResponse("cpak: host access denied"))
+            return
+        }
+        var granted = core.EmptyResponse()
+        granted.Ok = true
+        match linux.WriteAll(reply.Client, bytes.FromText(core.ResponseLine(granted))) {
+            Ok: {}
+            Err(error): {
+                linux.CloseDescriptor(reply.Client)
+                return
+            }
+        }
+        match self.Poller.Watch(reply.Client, TokenOf(reply.Client)) {
+            Ok: {}
+            Err(error): {
+                linux.CloseDescriptor(reply.Client)
+                return
+            }
+        }
+        self.Runs.Enqueue(CpakRun {
+            Client = reply.Client
+            Stage = 0
+            Process = -1
+            Deadline = linux.MonotonicMicroseconds() + Microseconds(10000)
+            Command = texts.Join(command, "\n")
+        })
+    }
+
+    fn cpakOutput(&self, descriptor i32) bool {
+        var count = self.Runs.Len()
+        var handled = false
+        while count > 0 {
+            count -= 1
+            const run = match self.Runs.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if handled || run.Client != descriptor {
+                self.Runs.Enqueue($run)
+                continue
+            }
+            handled = true
+            if run.Stage == 0 {
+                self.receiveStreams(run)
+                continue
+            }
+            discard linux.Signal(0 - run.Process, 9)
+            discard self.Poller.Forget(run.Client)
+            var stopped = run
+            stopped.Stage = 2
+            self.Runs.Enqueue($stopped)
+        }
+        handled
+    }
+
+    fn receiveStreams(&self, run CpakRun) void {
+        const arguments = texts.Split(run.Command, 10)
+        discard self.Poller.Forget(run.Client)
+        var carried = match linux.ReadWithDescriptors(run.Client, 1) {
+            Ok(found): found
+            Err(error): {
+                linux.CloseDescriptor(run.Client)
+                return
+            }
+        }
+        var streams = texts.NewList()
+        var valid = true
+        while true {
+            const next = match carried.Descriptors.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            streams.Append(format.I32(next))
+            if !streamDescriptor(next) {
+                valid = false
+            }
+        }
+        if !valid || streams.Len() != 3 {
+            closeStreams(streams)
+            self.closeRun(run.Client, core.FailureResponse(
+                    "cpak: expected terminal or pipe descriptors"))
+            return
+        }
+        var program = linux.NewProgram("/usr/bin/cpak", core.ArgumentVector(withName(arguments)))
+        program.Environment = cpakEnvironment()
+        program.Directory = core.Variable("HOME")
+        program.Input = streamAt(streams, 0)
+        program.Output = streamAt(streams, 1)
+        program.Error = streamAt(streams, 2)
+        program.NewSession = true
+        const started = linux.Start(program)
+        closeStreams(streams)
+        const process = match started {
+            Ok(found): found
+            Err(error): {
+                self.closeRun(run.Client, core.FailureResponse(
+                        "cpak: host command could not start"))
+                return
+            }
+        }
+        discard self.Poller.Watch(run.Client, TokenOf(run.Client))
+        self.Runs.Enqueue(CpakRun {
+            Client = run.Client
+            Stage = 1
+            Process = process
+            Deadline = 0
+            Command = ""
+        })
+    }
+
+    fn closeRun(&self, client i32, response core.BrokerResponse) void {
+        discard linux.WriteAll(client, bytes.FromText(core.ResponseLine(response)))
+        linux.CloseDescriptor(client)
+    }
+
+    fn collectRuns(&self, now u64) void {
+        var count = self.Runs.Len()
+        while count > 0 {
+            count -= 1
+            const run = match self.Runs.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if run.Stage == 0 {
+                if now >= run.Deadline {
+                    discard self.Poller.Forget(run.Client)
+                    self.closeRun(run.Client, core.FailureResponse(
+                            "cpak: expected terminal or pipe descriptors"))
+                    continue
+                }
+                self.Runs.Enqueue($run)
+                continue
+            }
+            const ended = linux.Collect(run.Process) else {
+                self.Runs.Enqueue($run)
+                continue
+            }
+            if ended.Process == 0 {
+                self.Runs.Enqueue($run)
+                continue
+            }
+            var code = ended.Code
+            if ended.Signal != 0 {
+                code = 130
+            }
+            if run.Stage == 1 {
+                discard self.Poller.Forget(run.Client)
+            }
+            discard linux.WriteAll(run.Client, bytes.FromText(cpakLine(code)))
+            linux.CloseDescriptor(run.Client)
+        }
+    }
+
+    fn runWake(&self) u64 {
+        var soonest u64 = 0
+        var count = self.Runs.Len()
+        while count > 0 {
+            count -= 1
+            const run = match self.Runs.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if run.Stage == 0 && (soonest == 0 || run.Deadline < soonest) {
+                soonest = run.Deadline
+            }
+            self.Runs.Enqueue($run)
+        }
+        soonest
+    }
+}
+
+fn withName(arguments texts.List) texts.List {
+    var vector = texts.NewList()
+    vector.Append("cpak")
+    var index = 0
+    while index < arguments.Len() {
+        vector.Append(arguments.At(index))
+        index += 1
+    }
+    vector
+}
+
+fn streamAt(streams texts.List, index i32) i32 {
+    match parse.I32(streams.At(index)) {
+        Ok(found): found
+        Err(problem): -1
+    }
+}
+
+fn closeStreams(streams texts.List) void {
+    var index = 0
+    while index < streams.Len() {
+        const descriptor = streamAt(streams, index)
+        index += 1
+        if descriptor >= 0 {
+            linux.CloseDescriptor(descriptor)
+        }
+    }
+}

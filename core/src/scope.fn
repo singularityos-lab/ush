@@ -8,6 +8,15 @@ struct Scope {
     Resource String
     Risk String
     Exact bool
+
+    fn Copy(self) Scope {
+        Scope {
+            Category = text.Copy(self.Category)
+            Resource = text.Copy(self.Resource)
+            Risk = text.Copy(self.Risk)
+            Exact = self.Exact
+        }
+    }
 }
 
 fn SuggestScope(category String, resource String) Scope {

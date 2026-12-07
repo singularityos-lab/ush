@@ -11,6 +11,14 @@ struct CpakRequest {
     Operation String
     Package String
     Flatpak bool
+
+    fn Copy(self) CpakRequest {
+        CpakRequest {
+            Operation = text.Copy(self.Operation)
+            Package = text.Copy(self.Package)
+            Flatpak = self.Flatpak
+        }
+    }
 }
 
 struct BrokerRequest {
@@ -27,6 +35,24 @@ struct BrokerRequest {
     Detail String
     HasCpak bool
     Cpak CpakRequest
+
+    fn Copy(self) BrokerRequest {
+        BrokerRequest {
+            Method = text.Copy(self.Method)
+            Category = text.Copy(self.Category)
+            Resource = text.Copy(self.Resource)
+            Reason = text.Copy(self.Reason)
+            Session = text.Copy(self.Session)
+            App = text.Copy(self.App)
+            Enable = self.Enable
+            Origin = text.Copy(self.Origin)
+            Pin = text.Copy(self.Pin)
+            Action = text.Copy(self.Action)
+            Detail = text.Copy(self.Detail)
+            HasCpak = self.HasCpak
+            Cpak = self.Cpak.Copy()
+        }
+    }
 }
 
 struct BrokerResponse {
@@ -41,6 +67,22 @@ struct BrokerResponse {
     Locked bool
     UnlockArmed bool
     UnlockCount i64
+
+    fn Copy(self) BrokerResponse {
+        BrokerResponse {
+            Decision = text.Copy(self.Decision)
+            Trusted = self.Trusted
+            Permissions = text.Copy(self.Permissions)
+            Error = text.Copy(self.Error)
+            Policy = text.Copy(self.Policy)
+            Enabled = self.Enabled
+            Ok = self.Ok
+            Message = text.Copy(self.Message)
+            Locked = self.Locked
+            UnlockArmed = self.UnlockArmed
+            UnlockCount = self.UnlockCount
+        }
+    }
 }
 
 fn NewBrokerRequest(method String) BrokerRequest {
@@ -168,25 +210,25 @@ fn ParseRequestLine(line String) Option<BrokerRequest> {
         }
     }
     var request = NewBrokerRequest("")
-    configText(&object, "method", &request.Method)
-    configText(&object, "category", &request.Category)
-    configText(&object, "resource", &request.Resource)
-    configText(&object, "reason", &request.Reason)
-    configText(&object, "session", &request.Session)
-    configText(&object, "app", &request.App)
-    configFlag(&object, "enable", &request.Enable)
-    configText(&object, "origin", &request.Origin)
-    configText(&object, "pin", &request.Pin)
-    configText(&object, "action", &request.Action)
-    configText(&object, "detail", &request.Detail)
+    JSONText(&object, "method", &request.Method)
+    JSONText(&object, "category", &request.Category)
+    JSONText(&object, "resource", &request.Resource)
+    JSONText(&object, "reason", &request.Reason)
+    JSONText(&object, "session", &request.Session)
+    JSONText(&object, "app", &request.App)
+    JSONFlag(&object, "enable", &request.Enable)
+    JSONText(&object, "origin", &request.Origin)
+    JSONText(&object, "pin", &request.Pin)
+    JSONText(&object, "action", &request.Action)
+    JSONText(&object, "detail", &request.Detail)
     match object.Take("cpak") {
         Some(value): match value {
             Object(found): {
                 var cpak = found
                 request.HasCpak = true
-                configText(&cpak, "operation", &request.Cpak.Operation)
-                configText(&cpak, "package", &request.Cpak.Package)
-                configFlag(&cpak, "flatpak", &request.Cpak.Flatpak)
+                JSONText(&cpak, "operation", &request.Cpak.Operation)
+                JSONText(&cpak, "package", &request.Cpak.Package)
+                JSONFlag(&cpak, "flatpak", &request.Cpak.Flatpak)
             }
             _: {}
         }
@@ -206,16 +248,16 @@ fn ParseResponseLine(line String) Option<BrokerResponse> {
         }
     }
     var response = EmptyResponse()
-    configText(&object, "decision", &response.Decision)
-    configFlag(&object, "trusted", &response.Trusted)
-    configText(&object, "permissions", &response.Permissions)
-    configText(&object, "error", &response.Error)
-    configText(&object, "policy", &response.Policy)
-    configFlag(&object, "enabled", &response.Enabled)
-    configFlag(&object, "ok", &response.Ok)
-    configText(&object, "message", &response.Message)
-    configFlag(&object, "locked", &response.Locked)
-    configFlag(&object, "unlock_armed", &response.UnlockArmed)
+    JSONText(&object, "decision", &response.Decision)
+    JSONFlag(&object, "trusted", &response.Trusted)
+    JSONText(&object, "permissions", &response.Permissions)
+    JSONText(&object, "error", &response.Error)
+    JSONText(&object, "policy", &response.Policy)
+    JSONFlag(&object, "enabled", &response.Enabled)
+    JSONFlag(&object, "ok", &response.Ok)
+    JSONText(&object, "message", &response.Message)
+    JSONFlag(&object, "locked", &response.Locked)
+    JSONFlag(&object, "unlock_armed", &response.UnlockArmed)
     match object.Take("unlock_count") {
         Some(value): match value {
             Number(found): match parse.I64(found) {

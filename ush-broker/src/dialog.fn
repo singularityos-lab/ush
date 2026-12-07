@@ -1,0 +1,594 @@
+package ush.broker
+
+import dbus
+import linux
+import std.format
+import std.io
+import std.parse
+import std.text
+import texts
+import ush.core
+
+fn PortalName() String {
+    "dev.sinty.ush.Portal"
+}
+
+fn PortalPath() String {
+    "/dev/sinty/ush/Portal"
+}
+
+fn PortalInterface() String {
+    "dev.sinty.ush.Portal1"
+}
+
+fn portalProbeMicroseconds() u64 {
+    3000000
+}
+
+methods Broker {
+    fn takeJob(&self, id u64) Option<Job> {
+        var count = self.Jobs.Len()
+        var taken = Option<Job>.None
+        while count > 0 {
+            count -= 1
+            const job = match self.Jobs.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if job.Id == id {
+                taken = .Some(job)
+                continue
+            }
+            self.Jobs.Enqueue($job)
+        }
+        taken
+    }
+
+    fn advance(&self, id u64) void {
+        const found = self.takeJob(id)
+        var job = match found {
+            Some(value): value
+            None: {
+                return
+            }
+        }
+        if self.Auto.Enabled {
+            self.finish(job, self.automatic(job.Dialog))
+            return
+        }
+        if job.Stage == 0 || job.Stage == 3 {
+            if self.portalOwned() {
+                const serial = self.askPortal(job.Dialog)
+                if serial != 0 {
+                    job.Stage = 1
+                    job.PortalSerial = serial
+                    self.Jobs.Enqueue($job)
+                    return
+                }
+            }
+            if job.Stage == 0 && self.linked() &&
+                linux.MonotonicMicroseconds() < self.Started + portalProbeMicroseconds() {
+                job.Stage = 3
+                job.Deadline = self.Started + portalProbeMicroseconds()
+                self.Jobs.Enqueue($job)
+                return
+            }
+        }
+        self.startFallback(job)
+    }
+
+    fn automatic(self, dialog Dialog) String {
+        match dialog.Kind {
+            Permission: self.Auto.Decide(dialog.Category, dialog.Resource, dialog.Reason)
+            _: {
+                if self.Auto.ConfirmVerdict(dialog.Title) return "allow"
+                "deny"
+            }
+        }
+    }
+
+    fn linked(&self) bool {
+        const taken = replace self.Link with .None
+        match taken {
+            Some(bus): {
+                self.Link = .Some(bus)
+                true
+            }
+            None: false
+        }
+    }
+
+    fn portalOwned(&self) bool {
+        const taken = replace self.Link with .None
+        var bus = match taken {
+            Some(found): found
+            None: {
+                return false
+            }
+        }
+        const owned = bus.NameHasOwner(PortalName())
+        self.Link = .Some(bus)
+        owned
+    }
+
+    fn askPortal(&self, dialog Dialog) u32 {
+        var member = "ShowConfirm"
+        var signature = "ss"
+        match dialog.Kind {
+            Permission: {
+                member = "ShowPermission"
+                signature = "sss"
+            }
+            DeveloperShell: {
+                member = "ShowPermission"
+                signature = "sss"
+            }
+            Choice: {
+                member = "ShowChoice"
+                signature = "ssss"
+            }
+            Confirm: {}
+        }
+        var call = dbus.NewMethodCall(PortalName(), PortalPath(), PortalInterface(), member)
+        const created = dbus.NewEncoder()
+        var body = match created {
+            Some(found): found
+            None: {
+                return 0
+            }
+        }
+        match dialog.Kind {
+            Confirm: {
+                body.String(dialog.Title)
+                body.String(dialog.Body)
+            }
+            Choice: {
+                body.String(dialog.Title)
+                body.String(dialog.Body)
+                body.String(dialog.AllowLabel)
+                body.String(dialog.BlockLabel)
+            }
+            _: {
+                body.String(DialogSafe(dialog.Category))
+                body.String(DialogSafe(dialog.Resource))
+                body.String(DialogSafe(dialog.Reason))
+            }
+        }
+        if !call.SetArguments(signature, $body) return 0
+        const taken = replace self.Link with .None
+        var bus = match taken {
+            Some(found): found
+            None: {
+                return 0
+            }
+        }
+        const sent = bus.Send($call)
+        self.Link = .Some(bus)
+        match sent {
+            Ok(serial): serial
+            Err(problem): 0
+        }
+    }
+
+    fn portalAnswered(&self, message dbus.Message) bool {
+        var count = self.Jobs.Len()
+        var handled = false
+        while count > 0 {
+            count -= 1
+            var job = match self.Jobs.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if handled || job.Stage != 1 || job.PortalSerial != message.ReplySerial {
+                self.Jobs.Enqueue($job)
+                continue
+            }
+            handled = true
+            const result = portalResult(job.Dialog, message)
+            if result == "" {
+                self.startFallback(job)
+                continue
+            }
+            self.finish(job, result)
+        }
+        handled
+    }
+
+    fn startFallback(&self, job Job) void {
+        var running = job.Copy()
+        match running.Dialog.Kind {
+            Permission: {
+                const permissionArgs = permissionTool(running.Dialog)
+                if self.startChild(&running, permissionArgs) return
+            }
+            Choice: {
+                const choiceArgs = choiceTool(running.Dialog)
+                if self.startChild(&running, choiceArgs) return
+                const confirmArgs = confirmTool(running.Dialog)
+                if self.startChild(&running, confirmArgs) return
+            }
+            _: {
+                const confirmArgs = confirmTool(running.Dialog)
+                if self.startChild(&running, confirmArgs) return
+            }
+        }
+        if linux.IsTerminal(0) && !self.terminalBusy() {
+            discard io.WriteStdoutText(terminalPrompt(running.Dialog))
+            running.Stage = 5
+            running.Output = 0
+            running.Process = -1
+            discard self.Poller.Watch(0, 16)
+            self.Jobs.Enqueue($running)
+            return
+        }
+        Note("no way to ask the user, refusing: " + running.Dialog.Title + running.Dialog.Category)
+        self.finish(running, "deny")
+    }
+
+    fn terminalBusy(&self) bool {
+        var count = self.Jobs.Len()
+        var busy = false
+        while count > 0 {
+            count -= 1
+            const job = match self.Jobs.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if job.Stage == 5 {
+                busy = true
+            }
+            self.Jobs.Enqueue($job)
+        }
+        busy
+    }
+
+    fn startChild(&self, &job Job, tool texts.List) bool {
+        if tool.Len() == 0 return false
+        const path = linux.FindProgram(tool.At(0))
+        if path == "" return false
+        const pipe = linux.Pipe() else {
+            return false
+        }
+        var program = linux.NewProgram(path, core.ArgumentVector(tool))
+        program.Environment = linux.Environment()
+        program.Output = pipe.Writer
+        program.Error = 2
+        const started = linux.Start(program)
+        linux.CloseDescriptor(pipe.Writer)
+        const process = match started {
+            Ok(found): found
+            Err(problem): {
+                linux.CloseDescriptor(pipe.Reader)
+                return false
+            }
+        }
+        job.Process = process
+        job.Output = pipe.Reader
+        job.Collected = ""
+        if tool.At(0) == "zenity" {
+            job.Stage = 2
+        }
+        if tool.At(0) == "kdialog" {
+            job.Stage = 4
+        }
+        match self.Poller.Watch(pipe.Reader, TokenOf(pipe.Reader)) {
+            Ok: {}
+            Err(problem): {
+                linux.CloseDescriptor(pipe.Reader)
+                discard linux.WaitFor(process)
+                return false
+            }
+        }
+        self.Jobs.Enqueue(job.Copy())
+        true
+    }
+
+    fn jobOutput(&self, descriptor i32) bool {
+        var count = self.Jobs.Len()
+        var handled = false
+        while count > 0 {
+            count -= 1
+            var job = match self.Jobs.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if handled || job.Output != descriptor || job.Stage < 2 {
+                self.Jobs.Enqueue($job)
+                continue
+            }
+            handled = true
+            self.readJob(job)
+        }
+        handled
+    }
+
+    fn readJob(&self, job Job) void {
+        var running = job.Copy()
+        const chunk = linux.ReadSome(running.Output, 4096) else {
+            self.closeJob(running, "")
+            return
+        }
+        const piece = chunk.Text() else {
+            self.closeJob(running, "")
+            return
+        }
+        if running.Stage == 5 {
+            running.Collected = running.Collected + piece
+            if text.ByteLen(piece) > 0 && !text.Contains(running.Collected, "\n") {
+                self.Jobs.Enqueue($running)
+                return
+            }
+            discard self.Poller.Forget(0)
+            self.finish(running, terminalAnswer(running.Dialog, running.Collected))
+            return
+        }
+        if text.ByteLen(piece) == 0 {
+            self.closeJob(running, running.Collected)
+            return
+        }
+        running.Collected = running.Collected + piece
+        self.Jobs.Enqueue($running)
+    }
+
+    fn closeJob(&self, job Job, output String) void {
+        discard self.Poller.Forget(job.Output)
+        linux.CloseDescriptor(job.Output)
+        var code = 1
+        match linux.WaitFor(job.Process) {
+            Ok(ended): {
+                code = core.StatusOf(ended)
+            }
+            Err(problem): {}
+        }
+        self.finish(job, childAnswer(job, code, output))
+    }
+
+    fn tick(&self, now u64) void {
+        var count = self.Jobs.Len()
+        var due = texts.NewList()
+        while count > 0 {
+            count -= 1
+            const job = match self.Jobs.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if job.Stage == 3 && now >= job.Deadline {
+                due.Append(format.U64(job.Id))
+            }
+            self.Jobs.Enqueue($job)
+        }
+        var index = 0
+        while index < due.Len() {
+            const id = match parse.U64(due.At(index)) {
+                Ok(found): found
+                Err(problem): {
+                    index += 1
+                    continue
+                }
+            }
+            index += 1
+            const found = self.takeJob(id)
+            match found {
+                Some(job): {
+                    var waiting = job
+                    waiting.Stage = 4
+                    if self.portalOwned() {
+                        waiting.Stage = 0
+                        self.Jobs.Enqueue($waiting)
+                        self.advance(id)
+                        continue
+                    }
+                    self.startFallback(waiting)
+                }
+                None: {}
+            }
+        }
+    }
+
+    fn nextWake(&self, now u64) i64 {
+        var soonest u64 = 0
+        var count = self.Jobs.Len()
+        while count > 0 {
+            count -= 1
+            const job = match self.Jobs.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if job.Stage == 3 && (soonest == 0 || job.Deadline < soonest) {
+                soonest = job.Deadline
+            }
+            self.Jobs.Enqueue($job)
+        }
+        const pending = self.taskWake()
+        if pending != 0 && (soonest == 0 || pending < soonest) {
+            soonest = pending
+        }
+        if soonest == 0 return 1000
+        if soonest <= now return 0
+        const left = i64.From((soonest - now) / 1000) else {
+            return 1000
+        }
+        if left > 1000 return 1000
+        left + 1
+    }
+}
+
+fn permissionTool(dialog Dialog) texts.List {
+    var message = "USH - Permission request\n\nCategory: " + DialogSafe(dialog.Category) +
+        "\nResource: " + DialogSafe(dialog.Resource)
+    const reason = DialogSafe(dialog.Reason)
+    if reason != "" {
+        message = message + "\n\nReason: " + reason
+    }
+    var tool = texts.NewList()
+    if linux.FindProgram("zenity") != "" {
+        tool.Append("zenity")
+        tool.Append("--list")
+        tool.Append("--title=USH - Permission request")
+        tool.Append("--text=" + message)
+        tool.Append("--column=Choice")
+        tool.Append("--column=Description")
+        tool.Append("allow")
+        tool.Append("Allow this time")
+        tool.Append("allow_session")
+        tool.Append("Allow for this session")
+        tool.Append("allow_always")
+        tool.Append("Always allow this resource")
+        tool.Append("deny")
+        tool.Append("Deny")
+        tool.Append("--width=500")
+        tool.Append("--height=350")
+        return tool
+    }
+    if linux.FindProgram("kdialog") != "" {
+        tool.Append("kdialog")
+        tool.Append("--menu")
+        tool.Append(text.Copy(message))
+        tool.Append("allow")
+        tool.Append("Allow this time")
+        tool.Append("allow_session")
+        tool.Append("Allow for session")
+        tool.Append("allow_always")
+        tool.Append("Always allow this resource")
+        tool.Append("deny")
+        tool.Append("Deny")
+    }
+    tool
+}
+
+fn confirmTool(dialog Dialog) texts.List {
+    var tool = texts.NewList()
+    if linux.FindProgram("zenity") != "" {
+        tool.Append("zenity")
+        tool.Append("--question")
+        tool.Append("--title=" + dialog.Title)
+        tool.Append("--text=" + dialog.Body)
+        tool.Append("--ok-label=Grant")
+        tool.Append("--cancel-label=Deny")
+        tool.Append("--width=500")
+        return tool
+    }
+    if linux.FindProgram("kdialog") != "" {
+        tool.Append("kdialog")
+        tool.Append("--title")
+        tool.Append(text.Copy(dialog.Title))
+        tool.Append("--yesno")
+        tool.Append(text.Copy(dialog.Body))
+    }
+    tool
+}
+
+fn choiceTool(dialog Dialog) texts.List {
+    var tool = texts.NewList()
+    if linux.FindProgram("zenity") == "" return tool
+    tool.Append("zenity")
+    tool.Append("--question")
+    tool.Append("--title=" + dialog.Title)
+    tool.Append("--text=" + dialog.Body)
+    tool.Append("--ok-label=" + dialog.AllowLabel)
+    tool.Append("--cancel-label=" + dialog.BlockLabel)
+    tool.Append("--width=500")
+    tool
+}
+
+fn childAnswer(job Job, code i32, output String) String {
+    match job.Dialog.Kind {
+        Permission: {
+            if code != 0 return "deny"
+            const choice = texts.Trim(output)
+            if choice == "" return "deny"
+            NormalizeDecision(choice)
+        }
+        _: {
+            if code == 0 return "allow"
+            "deny"
+        }
+    }
+}
+
+fn terminalPrompt(dialog Dialog) String {
+    const mark = texts.FromCode(27) + "[1;33m[USH broker]" + texts.FromCode(27) + "[0m "
+    match dialog.Kind {
+        Permission: {
+            var prompt = "\n" + mark + "Permission request\n  Category: " + dialog.Category +
+                "\n  Resource: " + dialog.Resource + "\n"
+            if dialog.Reason != "" {
+                prompt = prompt + "  Reason:   " + dialog.Reason + "\n"
+            }
+            prompt + "\n  [1] Allow this time\n  [2] Allow for this session\n" +
+                "  [3] Always allow this resource\n  [4] Deny (default)\n\nChoice: "
+        }
+        _: "\n" + mark + dialog.Title + "\n" + dialog.Body + "\nType 'yes' to confirm: "
+    }
+}
+
+fn terminalAnswer(dialog Dialog, typed String) String {
+    const answer = texts.Trim(texts.Cut(typed, "\n").Before)
+    match dialog.Kind {
+        Permission: {
+            if answer == "1" return "allow"
+            if answer == "2" return "allow_session"
+            if answer == "3" return "allow_always"
+            "deny"
+        }
+        _: {
+            if texts.Lower(answer) == "yes" return "allow"
+            "deny"
+        }
+    }
+}
+
+fn portalResult(dialog Dialog, message dbus.Message) String {
+    if !message.IsReturn() return ""
+    const created = message.Arguments()
+    var reader = match created {
+        Some(found): found
+        None: {
+            return ""
+        }
+    }
+    match dialog.Kind {
+        Permission: {
+            if message.Signature != "s" return ""
+            const decision = reader.String()
+            if reader.Failed() return ""
+            const known = texts.Fields("allow allow_session allow_always deny")
+            if known.Contains(decision) return decision
+            ""
+        }
+        DeveloperShell: {
+            if message.Signature != "s" return ""
+            const decision = reader.String()
+            if reader.Failed() || decision == "" return ""
+            if text.StartsWith(decision, "allow") return "allow"
+            "deny"
+        }
+        _: {
+            if message.Signature != "b" return ""
+            const allowed = reader.Bool()
+            if reader.Failed() return ""
+            if allowed return "allow"
+            "deny"
+        }
+    }
+}
+
+fn TokenOf(descriptor i32) u64 {
+    const value = match u64.From(descriptor) {
+        Ok(found): found
+        Err(problem): 0
+    }
+    value + 16
+}

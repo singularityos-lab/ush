@@ -144,9 +144,9 @@ fn readRules(&engine PolicyEngine, path String) void {
                 Object(found): {
                     var object = found
                     var rule = Rule { Category = "" Resource = "" Decision = "" }
-                    configText(&object, "category", &rule.Category)
-                    configText(&object, "resource", &rule.Resource)
-                    configText(&object, "decision", &rule.Decision)
+                    JSONText(&object, "category", &rule.Category)
+                    JSONText(&object, "resource", &rule.Resource)
+                    JSONText(&object, "decision", &rule.Decision)
                     if rule.Category != "" && rule.Decision != "" {
                         engine.Set(rule.Category, rule.Resource, rule.Decision)
                     }

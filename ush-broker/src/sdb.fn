@@ -1,0 +1,139 @@
+package ush.broker
+
+import std.json
+import std.text
+import texts
+import ush.core
+
+fn MessageRemoteRefused() String {
+    "Bootloader unlock cannot be armed over the debug bridge. Do it on the device itself."
+}
+
+fn MessagePeerUnverified() String {
+    "The request could not be attributed to your account and was refused."
+}
+
+fn MessagePinRequired() String {
+    "Enter your PIN to allow bootloader unlock."
+}
+
+fn sdbMessage(name String) String {
+    if name == "absent" return "The debug bridge is not installed on this image."
+    if name == "unknown" return "The state of the debug bridge could not be determined."
+    if name == "remote" {
+        return "The debug bridge cannot be switched on or off from a remote host."
+    }
+    if name == "start" return "The debug bridge did not start. It is not accepting connections."
+    if name == "stop" {
+        return "The debug bridge could not be stopped and may still be accepting connections."
+    }
+    if name == "on" return "The debug bridge is on."
+    if name == "off" return "The debug bridge is off."
+    "The debug bridge cannot be controlled on this system."
+}
+
+fn PinWellFormed(pin String) bool {
+    pin != "" && !text.Contains(pin, "\r") && !text.Contains(pin, "\n")
+}
+
+struct Elevation {
+    Valid bool
+    Resource String
+    Prompt String
+    Refusal String
+    NeedsRoot String
+}
+
+fn DescribeElevation(deed String, detail String) Elevation {
+    const target = texts.Trim(detail)
+    var described = Elevation {
+        Valid = true
+        Resource = text.Copy(deed)
+        Prompt = ""
+        Refusal = ""
+        NeedsRoot = ""
+    }
+    if deed == "shell-root" {
+        described.Prompt = "Open a ROOT shell on this device over the debug bridge."
+        described.NeedsRoot = "root shell"
+        return described
+    }
+    if deed == "write-system" {
+        if target == "" return refusedElevation("write-system requires a target path")
+        described.Resource = "write-system:" + target
+        described.Prompt = "Write to the system path " + target + " over the debug bridge."
+        described.NeedsRoot = "system write"
+        return described
+    }
+    if deed == "bind-privileged-port" {
+        if target == "" return refusedElevation("bind-privileged-port requires a port")
+        described.Resource = "bind-privileged-port:" + target
+        described.Prompt = "Bind privileged port " + target + " over the debug bridge."
+        return described
+    }
+    if deed == "assist" {
+        described.Prompt = "Start a bounded, read-only assistance session over the debug bridge."
+        return described
+    }
+    refusedElevation("unknown elevation action")
+}
+
+fn refusedElevation(reason String) Elevation {
+    Elevation { Valid = false Resource = "" Prompt = "" Refusal = text.Copy(reason) NeedsRoot = "" }
+}
+
+fn lockedFromBody(body String) Option<LockState> {
+    const parsed = json.Parse(body) else {
+        return .None
+    }
+    var object = match parsed {
+        Object(found): found
+        _: {
+            return .None
+        }
+    }
+    var state = LockState { Locked = false UnlockArmed = false UnlockCount = 0 }
+    core.JSONFlag(&object, "locked", &state.Locked)
+    core.JSONFlag(&object, "unlock_armed", &state.UnlockArmed)
+    match object.Take("unlock_count") {
+        Some(value): match value {
+            Number(found): {
+                state.UnlockCount = parseCount(found)
+            }
+            _: {}
+        }
+        None: {}
+    }
+    .Some(state)
+}
+
+struct LockState {
+    Locked bool
+    UnlockArmed bool
+    UnlockCount i64
+}
+
+struct ArmReply {
+    Ok bool
+    Message String
+}
+
+fn armFromBody(body String) Option<ArmReply> {
+    const parsed = json.Parse(body) else {
+        return .None
+    }
+    var object = match parsed {
+        Object(found): found
+        _: {
+            return .None
+        }
+    }
+    var reply = ArmReply { Ok = false Message = "" }
+    core.JSONFlag(&object, "ok", &reply.Ok)
+    core.JSONText(&object, "message", &reply.Message)
+    .Some(reply)
+}
+
+fn sdbGrantKey(peer String, deed String) String {
+    peer + "|" + deed
+}

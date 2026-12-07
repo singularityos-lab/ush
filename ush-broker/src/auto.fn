@@ -1,0 +1,157 @@
+package ush.broker
+
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.json
+import std.pattern
+import std.text
+import texts
+import ush.core
+
+struct AutoRule {
+    Category String
+    Resource String
+    Match String
+    Decision String
+}
+
+struct AutoDecider {
+    Enabled bool
+    Default String
+    Confirm bool
+    LogPath String
+    categories texts.List
+    resources texts.List
+    matches texts.List
+    decisions texts.List
+
+    fn ruleMatches(self, index i32, category String, resource String) bool {
+        const wanted = self.categories.At(index)
+        if wanted != "" && texts.Lower(wanted) != texts.Lower(category) return false
+        const target = self.resources.At(index)
+        const kind = texts.Lower(self.matches.At(index))
+        if kind == "prefix" return text.StartsWith(resource, target)
+        if kind == "substr" return text.Contains(resource, target)
+        if kind == "regex" return pattern.Matches(resource, target)
+        resource == target
+    }
+
+    fn Decide(self, category String, resource String, reason String) String {
+        var decision = text.Copy(self.Default)
+        var matched = -1
+        var index = 0
+        while index < self.categories.Len() {
+            if self.ruleMatches(index, category, resource) {
+                decision = text.Copy(self.decisions.At(index))
+                matched = index
+                break
+            }
+            index += 1
+        }
+        self.log("permission", category, resource, reason, decision, matched)
+        decision
+    }
+
+    fn ConfirmVerdict(self, title String) bool {
+        var answer = "deny"
+        if self.Confirm {
+            answer = "allow"
+        }
+        self.log("confirm", "confirm", title, "", answer, -1)
+        self.Confirm
+    }
+
+    fn log(
+        self,
+        kind String,
+        category String,
+        resource String,
+        reason String,
+        decision String,
+        rule i32
+    ) void {
+        if self.LogPath == "" return
+        var line = "{\"ts\":" + texts.JSONText(TimeStamp(nowLocal())) + ",\"kind\":" +
+            texts.JSONText(kind) + ",\"category\":" + texts.JSONText(category) + ",\"resource\":" +
+            texts.JSONText(resource)
+        if reason != "" {
+            line = line + ",\"reason\":" + texts.JSONText(reason)
+        }
+        line = line + ",\"decision\":" + texts.JSONText(decision) + ",\"rule\":" +
+            format.I32(rule) + "}\n"
+        const descriptor = linux.OpenToAppend(self.LogPath) else {
+            return
+        }
+        discard linux.ChangeDescriptorMode(descriptor, 384)
+        discard linux.WriteAll(descriptor, bytes.FromText(line))
+        linux.CloseDescriptor(descriptor)
+    }
+}
+
+fn NewAutoDecider() AutoDecider {
+    const chosen = texts.Trim(core.Variable("USH_BROKER_AUTO"))
+    var decider = AutoDecider {
+        Enabled = chosen != ""
+        Default = NormalizeDecision(chosen)
+        Confirm = texts.Lower(texts.Trim(core.Variable("USH_BROKER_CONFIRM"))) == "yes"
+        LogPath = texts.Trim(core.Variable("USH_BROKER_DECISION_LOG"))
+        categories = texts.NewList()
+        resources = texts.NewList()
+        matches = texts.NewList()
+        decisions = texts.NewList()
+    }
+    if !decider.Enabled return decider
+    const rulesPath = texts.Trim(core.Variable("USH_BROKER_RULES"))
+    if rulesPath != "" {
+        loadAutoRules(&decider, rulesPath)
+    }
+    Note("AUTO decision mode active (no user dialogs), default " + decider.Default + ", " +
+        format.I32(decider.categories.Len()) + " rules")
+    decider
+}
+
+fn loadAutoRules(&decider AutoDecider, path String) void {
+    const source = fs.ReadTextSync(path, 16777216) else {
+        Note("auto rules unreadable, using the default verdict only: " + path)
+        return
+    }
+    const parsed = json.Parse(source) else {
+        Note("auto rules are not JSON, using the default verdict only: " + path)
+        return
+    }
+    var items = match parsed {
+        Array(found): found
+        _: {
+            return
+        }
+    }
+    var more = true
+    while more {
+        match items.PopFront() {
+            Some(item): match item {
+                Object(found): {
+                    var object = found
+                    var rule = AutoRule { Category = "" Resource = "" Match = "" Decision = "" }
+                    core.JSONText(&object, "category", &rule.Category)
+                    core.JSONText(&object, "resource", &rule.Resource)
+                    core.JSONText(&object, "match", &rule.Match)
+                    core.JSONText(&object, "decision", &rule.Decision)
+                    if texts.Lower(rule.Match) == "regex" && !pattern.IsValid(rule.Resource) {
+                        Note("auto rule has an invalid pattern, it will never match: " +
+                            rule.Resource)
+                    }
+                    decider.categories.Append(text.Copy(rule.Category))
+                    decider.resources.Append(text.Copy(rule.Resource))
+                    decider.matches.Append(text.Copy(rule.Match))
+                    decider.decisions.Append(NormalizeDecision(rule.Decision))
+                }
+                _: {}
+            }
+            None: {
+                more = false
+            }
+        }
+    }
+}

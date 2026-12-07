@@ -13,6 +13,8 @@ fn main(args [String]) i32 {
     for value in args {
         arguments.Append(value + "")
     }
+    const tool = toolOf(arguments)
+    if tool == "perm" return RunPerm(toolArguments(arguments))
     const self = linux.ReadLink("/proc/self/exe") else {
         core.Complain("ush: cannot find its own executable\n")
         return 1
@@ -49,6 +51,26 @@ fn main(args [String]) i32 {
         }
     }
     runParent(config, profile, self, vector, arguments)
+}
+
+fn toolOf(arguments texts.List) String {
+    const invoked = core.BaseName(linux.InvokedAs())
+    if invoked == "perm" return invoked
+    if arguments.Len() >= 1 && arguments.At(0) == "perm" return "perm"
+    ""
+}
+
+fn toolArguments(arguments texts.List) texts.List {
+    var rest = texts.NewList()
+    var index = 0
+    if core.BaseName(linux.InvokedAs()) != "perm" {
+        index = 1
+    }
+    while index < arguments.Len() {
+        rest.Append(text.Copy(arguments.At(index)))
+        index += 1
+    }
+    rest
 }
 
 fn withName(arguments texts.List) texts.List {

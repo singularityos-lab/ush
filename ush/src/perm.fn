@@ -1,0 +1,322 @@
+package ush
+
+import linux
+import std.json
+import std.path
+import std.text
+import texts
+import ush.core
+
+fn permUsage() i32 {
+    core.Complain("usage: perm <category> <resource> [reason]\n")
+    core.Complain("       perm trust <app>        (allow all permissions for app)\n")
+    core.Complain("       perm untrust <app>      (revoke blanket permission for app)\n")
+    core.Complain(
+        "       perm trust-dir [path]   (full host access for a dev dir: build/run/git)\n"
+    )
+    core.Complain("       perm untrust-dir [path] (revoke a dev dir's trust)\n")
+    core.Complain(
+        "       perm sync-dirs          (share here the dev dirs trusted in the other shell)\n"
+    )
+    core.Complain("       perm list-dirs          (list trusted dev dirs)\n")
+    core.Complain("       perm lan on|off|status  (share this computer's network with ush)\n")
+    core.Complain("  categories: network, filesystem, device, service\n")
+    1
+}
+
+fn say(line String) void {
+    print(line)
+}
+
+fn developerProfile() bool {
+    core.Variable("USH_PROFILE") == "dev"
+}
+
+fn permRequest(method String) core.BrokerRequest {
+    var request = core.NewBrokerRequest(method)
+    request.Session = core.Variable("USH_SESSION_ID")
+    request
+}
+
+fn permCall(request core.BrokerRequest, milliseconds i64) Result<core.BrokerResponse, String> {
+    const answered = core.CallBroker(request, milliseconds)
+    const response = match answered {
+        Ok(found): found
+        Err(reason): {
+            return .Err(reason)
+        }
+    }
+    if response.Error != "" return .Err("broker: " + response.Error)
+    .Ok(response)
+}
+
+fn quick() i64 {
+    match i64.From(core.DialMilliseconds()) {
+        Ok(found): found
+        Err(problem): 12000
+    }
+}
+
+fn resolveDirectory(given String) Result<String, String> {
+    const here = linux.ReadLink("/proc/self/cwd") else {
+        return .Err("cannot read the working directory")
+    }
+    if given == "" return .Ok(path.Normalize(here))
+    if path.IsAbsolute(given) return .Ok(path.Normalize(given))
+    .Ok(path.Normalize(path.Join(here, given)))
+}
+
+fn resolveApp(name String) Result<String, String> {
+    var found = text.Copy(name)
+    if !text.Contains(name, "/") {
+        found = linux.FindProgram(name)
+        if found == "" return .Err("\"" + name + "\" not found on PATH (give a full path)")
+    }
+    match resolveDirectory(found) {
+        Ok(absolute): match linux.ResolvePath(absolute) {
+            Ok(resolved): .Ok(resolved)
+            Err(problem): .Ok(absolute)
+        }
+        Err(reason): .Err(reason)
+    }
+}
+
+fn failed(verb String, reason String) i32 {
+    core.Complain("perm " + verb + ": " + reason + "\n")
+    1
+}
+
+fn RunPerm(arguments texts.List) i32 {
+    if arguments.Len() == 0 return permUsage()
+    if !core.BrokerAvailable() {
+        core.Complain("perm: broker not available (USH-broker not running?)\n")
+        return 1
+    }
+    const verb = text.Copy(arguments.At(0))
+    if verb == "lan" return permLan(arguments)
+    if verb == "trust" || verb == "untrust" return permApp(verb, arguments)
+    if verb == "trust-dir" || verb == "untrust-dir" return permDir(verb, arguments)
+    if verb == "sync-dirs" return permSync()
+    if verb == "list-dirs" return permList()
+    if arguments.Len() < 2 {
+        core.Complain("usage: perm <category> <resource> [reason]\n")
+        return 1
+    }
+    var request = permRequest("RequestPermission")
+    request.Category = text.Copy(verb)
+    request.Resource = text.Copy(arguments.At(1))
+    var index = 2
+    var reason = ""
+    while index < arguments.Len() {
+        if reason != "" {
+            reason = reason + " "
+        }
+        reason = reason + arguments.At(index)
+        index += 1
+    }
+    request.Reason = text.Copy(reason)
+    const answered = permCall(request, core.PermissionMilliseconds())
+    const response = match answered {
+        Ok(found): found
+        Err(problem): {
+            core.Complain("perm: request failed: " + problem + "\n")
+            return 1
+        }
+    }
+    var decision = text.Copy(response.Decision)
+    if decision == "" {
+        decision = "deny"
+    }
+    say("perm: decision=" + decision)
+    if decision == "deny" return 1
+    0
+}
+
+fn permLan(arguments texts.List) i32 {
+    var sub = "status"
+    if arguments.Len() >= 2 {
+        sub = text.Copy(arguments.At(1))
+    }
+    if sub == "on" {
+        match permCall(permRequest("AllowLan"), core.PermissionMilliseconds()) {
+            Ok(response): {}
+            Err(reason): {
+                return failed("lan", reason)
+            }
+        }
+        say("perm: ush now shares this computer's network; run 'restart' to apply it here")
+        return 0
+    }
+    if sub == "off" {
+        match permCall(permRequest("DenyLan"), quick()) {
+            Ok(response): {}
+            Err(reason): {
+                return failed("lan", reason)
+            }
+        }
+        say("perm: ush is back on its own isolated network; run 'restart' to apply it here")
+        return 0
+    }
+    if sub != "status" {
+        core.Complain("usage: perm lan on|off|status\n")
+        return 1
+    }
+    const answered = permCall(permRequest("LanStatus"), quick())
+    const response = match answered {
+        Ok(found): found
+        Err(reason): {
+            return failed("lan", reason)
+        }
+    }
+    const active = core.Variable("USH_LAN") == "1"
+    say(lanState(response.Trusted, active))
+    0
+}
+
+fn lanState(shared bool, active bool) String {
+    if shared && active return "lan: shared"
+    if shared return "lan: shared from the next session (run 'restart')"
+    if active return "lan: isolated from the next session (run 'restart')"
+    "lan: isolated"
+}
+
+fn permApp(verb String, arguments texts.List) i32 {
+    if arguments.Len() < 2 {
+        return failed(verb, "specify an application name or path")
+    }
+    const resolved = resolveApp(arguments.At(1))
+    const executable = match resolved {
+        Ok(found): found
+        Err(reason): {
+            return failed(verb, reason)
+        }
+    }
+    if verb == "trust" {
+        var request = permRequest("AllowApp")
+        request.App = text.Copy(executable)
+        match permCall(request, core.PermissionMilliseconds()) {
+            Ok(response): {}
+            Err(reason): {
+                return failed(verb, reason)
+            }
+        }
+        say("perm: " + executable + " is now trusted (all permissions allowed)")
+        return 0
+    }
+    var request = permRequest("DenyApp")
+    request.App = text.Copy(executable)
+    match permCall(request, quick()) {
+        Ok(response): {}
+        Err(reason): {
+            return failed(verb, reason)
+        }
+    }
+    say("perm: " + executable + " is no longer trusted")
+    0
+}
+
+fn permDir(verb String, arguments texts.List) i32 {
+    var given = ""
+    if arguments.Len() >= 2 {
+        given = text.Copy(arguments.At(1))
+    }
+    const resolved = resolveDirectory(given)
+    const directory = match resolved {
+        Ok(found): found
+        Err(reason): {
+            return failed(verb, reason)
+        }
+    }
+    if verb == "trust-dir" {
+        var request = permRequest("TrustDir")
+        request.Resource = text.Copy(directory)
+        if developerProfile() {
+            request.Category = "devdir-dev"
+        }
+        match permCall(request, core.PermissionMilliseconds()) {
+            Ok(response): {}
+            Err(reason): {
+                return failed(verb, reason)
+            }
+        }
+        say("perm: " + directory + " is now a trusted dev dir (full host access: build, run, git).")
+        say(
+            "      Applied live to this session - cd into it. " +
+            "(If it doesn't update, run 'restart'.)"
+        )
+        return 0
+    }
+    var request = permRequest("UntrustDir")
+    request.Resource = text.Copy(directory)
+    match permCall(request, quick()) {
+        Ok(response): {}
+        Err(reason): {
+            return failed(verb, reason)
+        }
+    }
+    say("perm: " + directory + " is no longer a trusted dev dir. Restart ush to apply.")
+    0
+}
+
+fn permSync() i32 {
+    var request = permRequest("SyncDevDirs")
+    request.Enable = developerProfile()
+    const answered = permCall(request, core.PermissionMilliseconds())
+    const response = match answered {
+        Ok(found): found
+        Err(reason): {
+            return failed("sync-dirs", reason)
+        }
+    }
+    if response.Message == "" || response.Message == "0" {
+        say("perm: trusted dev dirs already in sync")
+        return 0
+    }
+    say("perm: " + response.Message +
+        " trusted dev dir(s) shared here too. Run 'restart' if one does not show up.")
+    0
+}
+
+fn permList() i32 {
+    var request = permRequest("ListDevDirs")
+    request.Enable = developerProfile()
+    var listed = "[]"
+    match permCall(request, quick()) {
+        Ok(response): {
+            listed = text.Copy(response.Permissions)
+        }
+        Err(problem): {}
+    }
+    const parsed = json.Parse(listed) else {
+        say(listed)
+        return 0
+    }
+    var entries = match parsed {
+        Array(found): found
+        _: {
+            say(listed)
+            return 0
+        }
+    }
+    var count = 0
+    while true {
+        const next = entries.PopFront()
+        const entry = match next {
+            Some(found): found
+            None: {
+                break
+            }
+        }
+        match entry {
+            Text(value): {
+                say(value)
+                count += 1
+            }
+            _: {}
+        }
+    }
+    if count == 0 {
+        say("perm: no trusted dev dirs")
+    }
+    0
+}

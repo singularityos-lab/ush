@@ -15,6 +15,7 @@ fn main(args [String]) i32 {
     }
     const tool = toolOf(arguments)
     if tool == "perm" return RunPerm(toolArguments(arguments))
+    if tool == "--open-uri" return RunOpenURI(toolArguments(arguments))
     const self = linux.ReadLink("/proc/self/exe") else {
         core.Complain("ush: cannot find its own executable\n")
         return 1
@@ -57,6 +58,7 @@ fn toolOf(arguments texts.List) String {
     const invoked = core.BaseName(linux.InvokedAs())
     if invoked == "perm" return invoked
     if arguments.Len() >= 1 && arguments.At(0) == "perm" return "perm"
+    if arguments.Len() >= 1 && arguments.At(0) == "--open-uri" return "--open-uri"
     ""
 }
 

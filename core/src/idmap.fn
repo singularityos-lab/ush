@@ -1,0 +1,74 @@
+package ush.core
+
+import std.format
+import std.fs
+import std.parse
+import std.text
+import texts
+
+struct SubordinateRange {
+    Found bool
+    Start u64
+    Count u64
+}
+
+fn LookupSubordinate(file String, user String, id u32) SubordinateRange {
+    const missing = SubordinateRange { Found = false Start = 0 Count = 0 }
+    const content = fs.ReadTextSync(file, 1048576) else {
+        return missing
+    }
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const parts = texts.Split(texts.Trim(lines.At(index)), 58)
+        index += 1
+        if parts.Len() != 3 continue
+        if parts.At(0) != user && parts.At(0) != format.U32(id) continue
+        const start = parse.U64(parts.At(1)) else {
+            continue
+        }
+        const count = parse.U64(parts.At(2)) else {
+            continue
+        }
+        if count == 0 continue
+        return SubordinateRange { Found = true Start = start Count = count }
+    }
+    missing
+}
+
+fn IdentityMap(id u64, range SubordinateRange) texts.List {
+    var triples = texts.NewList()
+    if id == 0 || id >= range.Count {
+        triples.Append("0")
+        triples.Append(format.U64(id))
+        triples.Append("1")
+        triples.Append("1")
+        triples.Append(format.U64(range.Start))
+        triples.Append(format.U64(range.Count))
+        return triples
+    }
+    triples.Append("0")
+    triples.Append(format.U64(range.Start))
+    triples.Append(format.U64(id))
+    triples.Append(format.U64(id))
+    triples.Append(format.U64(id))
+    triples.Append("1")
+    triples.Append(format.U64(id + 1))
+    triples.Append(format.U64(range.Start + id))
+    triples.Append(format.U64(range.Count - id))
+    triples
+}
+
+fn SingleMap(id u64) String {
+    "0 " + format.U64(id) + " 1\n"
+}
+
+fn ArgumentVector(list texts.List) String {
+    var vector = ""
+    var index = 0
+    while index < list.Len() {
+        vector = vector + list.At(index) + "\0"
+        index += 1
+    }
+    text.Copy(vector)
+}

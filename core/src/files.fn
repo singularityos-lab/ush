@@ -1,0 +1,111 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.fs
+import texts
+
+fn Names(directory String) texts.List {
+    var names = texts.NewList()
+    const opened = fs.OpenDir(directory) else {
+        return names
+    }
+    var reader = opened
+    var more = true
+    while more {
+        const next = reader.Next() else {
+            return names.Sorted()
+        }
+        match next {
+            Some(name): names.Append($name)
+            None: {
+                more = false
+            }
+        }
+    }
+    names.Sorted()
+}
+
+fn kindOf(path String) u32 {
+    const status = linux.LinkStatus(path) else {
+        return 0
+    }
+    status.Mode & 61440
+}
+
+fn modeOf(path String) u32 {
+    const status = linux.Status(path) else {
+        return 0
+    }
+    status.Mode & 4095
+}
+
+fn IsDirectory(path String) bool {
+    const status = linux.Status(path) else {
+        return false
+    }
+    (status.Mode & 61440) == 16384
+}
+
+fn IsLink(path String) bool {
+    kindOf(path) == 40960
+}
+
+fn Exists(path String) bool {
+    match linux.LinkStatus(path) {
+        Ok(found): true
+        Err(error): false
+    }
+}
+
+fn Touch(path String) bool {
+    if Exists(path) return true
+    match linux.WriteWhole(path, bytes.FromText("")) {
+        Ok: true
+        Err(error): false
+    }
+}
+
+fn CopyEntry(from String, to String) void {
+    const kind = kindOf(from)
+    if kind == 40960 {
+        const target = linux.ReadLink(from) else {
+            return
+        }
+        discard linux.SymbolicLink(target, to)
+        return
+    }
+    if kind == 16384 {
+        discard linux.MakeDirectory(to, modeOf(from))
+        CopyTree(from, to)
+        return
+    }
+    if kind == 32768 {
+        discard linux.CopyFile(from, to, modeOf(from))
+    }
+}
+
+fn CopyTree(from String, to String) void {
+    const names = Names(from)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        CopyEntry(from + "/" + name, to + "/" + name)
+    }
+}
+
+fn Bind(source String, target String, readOnly bool) Result<void, linux.Error> {
+    const flags = linux.BindMount() | linux.Recursive()
+    match linux.Mount(source, target, "", flags, "") {
+        Ok: {}
+        Err(error): {
+            return .Err(error)
+        }
+    }
+    if readOnly {
+        const again = linux.BindMount() | linux.Remount() | linux.ReadOnly() | linux.Recursive()
+        discard linux.Mount(source, target, "", again, "")
+    }
+    .Ok
+}

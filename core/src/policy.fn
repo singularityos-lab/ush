@@ -1,0 +1,191 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.fs
+import std.json
+import std.text
+import texts
+
+struct Rule {
+    Category String
+    Resource String
+    Decision String
+}
+
+struct PolicyEngine {
+    Path String
+    categories texts.List
+    resources texts.List
+    decisions texts.List
+
+    fn Len(self) i32 {
+        self.categories.Len()
+    }
+
+    fn At(self, index i32) Rule {
+        Rule {
+            Category = text.Copy(self.categories.At(index))
+            Resource = text.Copy(self.resources.At(index))
+            Decision = text.Copy(self.decisions.At(index))
+        }
+    }
+
+    fn find(self, category String, resource String) i32 {
+        var index = 0
+        while index < self.categories.Len() {
+            if self.categories.At(index) == category && self.resources.At(index) == resource {
+                return index
+            }
+            index += 1
+        }
+        - 1
+    }
+
+    fn Check(self, category String, resource String) Option<String> {
+        const exact = self.find(category, resource)
+        if exact >= 0 return .Some(text.Copy(self.decisions.At(exact)))
+        var best = -1
+        var index = 0
+        while index < self.categories.Len() {
+            const candidate = self.resources.At(index)
+            const matches = self.categories.At(index) == category && candidate != "*" &&
+                ResourceMatchesScope(category, candidate, resource)
+            const longer = best < 0 ||
+                text.ByteLen(candidate) > text.ByteLen(self.resources.At(best))
+            if matches && longer {
+                best = index
+            }
+            index += 1
+        }
+        if best >= 0 return .Some(text.Copy(self.decisions.At(best)))
+        const any = self.find(category, "*")
+        if any >= 0 return .Some(text.Copy(self.decisions.At(any)))
+        .None
+    }
+
+    fn Set(&self, category String, resource String, decision String) void {
+        const found = self.find(category, resource)
+        if found >= 0 {
+            self.decisions.Set(found, text.Copy(decision))
+            return
+        }
+        self.categories.Append(text.Copy(category))
+        self.resources.Append(text.Copy(resource))
+        self.decisions.Append(text.Copy(decision))
+    }
+
+    fn Remove(&self, category String, resource String) void {
+        const found = self.find(category, resource)
+        if found < 0 return
+        self.categories = self.categories.WithoutAt(found)
+        self.resources = self.resources.WithoutAt(found)
+        self.decisions = self.decisions.WithoutAt(found)
+    }
+
+    fn Save(self) Result<void, String> {
+        var document = "[\n"
+        var index = 0
+        while index < self.categories.Len() {
+            if index > 0 {
+                document = document + ",\n"
+            }
+            document = document + ruleText(self.categories.At(index), self.resources.At(index),
+                self.decisions.At(index))
+            index += 1
+        }
+        document = document + "\n]\n"
+        const folder = texts.CleanPath(self.Path + "/..")
+        if !MakeTree(folder, 448) return .Err("cannot create " + folder)
+        match linux.WriteWhole(self.Path, bytes.FromText(document)) {
+            Ok: {
+                discard linux.ChangeMode(self.Path, 384)
+                .Ok
+            }
+            Err(error): .Err("cannot write " + self.Path + ": " + linux.Describe(error))
+        }
+    }
+}
+
+fn LoadPolicy(path String) PolicyEngine {
+    var engine = PolicyEngine {
+        Path = text.Copy(path)
+        categories = texts.NewList()
+        resources = texts.NewList()
+        decisions = texts.NewList()
+    }
+    readRules(&engine, path)
+    if engine.find("dbus.notifications", "*") < 0 {
+        engine.Set("dbus.notifications", "*", "allow")
+    }
+    if engine.find("dbus.portal", "*") < 0 {
+        engine.Set("dbus.portal", "*", "allow")
+    }
+    engine
+}
+
+fn readRules(&engine PolicyEngine, path String) void {
+    const source = fs.ReadTextSync(path, 16777216) else {
+        return
+    }
+    const parsed = json.Parse(source) else {
+        return
+    }
+    var items = match parsed {
+        Array(found): found
+        _: {
+            return
+        }
+    }
+    var more = true
+    while more {
+        match items.PopFront() {
+            Some(item): match item {
+                Object(found): {
+                    var object = found
+                    var rule = Rule { Category = "" Resource = "" Decision = "" }
+                    configText(&object, "category", &rule.Category)
+                    configText(&object, "resource", &rule.Resource)
+                    configText(&object, "decision", &rule.Decision)
+                    if rule.Category != "" && rule.Decision != "" {
+                        engine.Set(rule.Category, rule.Resource, rule.Decision)
+                    }
+                }
+                _: {}
+            }
+            None: {
+                more = false
+            }
+        }
+    }
+}
+
+fn PolicyPath(storageDir String) String {
+    storageDir + "/policy.json"
+}
+
+fn LanShared(engine PolicyEngine) bool {
+    match engine.Check("lan", "local-network") {
+        Some(decision): decision == "allow"
+        None: false
+    }
+}
+
+fn TrustedDevDirs(engine PolicyEngine, developer bool) texts.List {
+    var dirs = texts.NewList()
+    var index = 0
+    while index < engine.Len() {
+        const rule = engine.At(index)
+        index += 1
+        if rule.Decision != "allow" continue
+        if rule.Category == "devdir" || (developer && rule.Category == "devdir-dev") {
+            dirs.Append(text.Copy(rule.Resource))
+        }
+    }
+    dirs
+}
+
+fn ruleText(category String, resource String, decision String) String {
+    "  {\n    \"category\": " + texts.JSONText(category) + ",\n    \"resource\": " +
+        texts.JSONText(resource) + ",\n    \"decision\": " + texts.JSONText(decision) + "\n  }"
+}

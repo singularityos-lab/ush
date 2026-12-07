@@ -1,0 +1,192 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.fs
+import std.text
+import texts
+
+test "a user with no subordinate range is found missing" {
+    const range = LookupSubordinate("/definitely/not/here", "nobody", 65534)
+    expect(!range.Found)
+}
+
+test "the identity map keeps the user id and maps root to the range" {
+    const range = SubordinateRange { Found = true Start = 100000 Count = 65536 }
+    const map = texts.Join(IdentityMap(1000, range), " ")
+    expect(map == "0 100000 1000 1000 1000 1 1001 101000 64536")
+}
+
+test "a user id outside the range maps root to the user" {
+    const range = SubordinateRange { Found = true Start = 1002 Count = 500 }
+    const map = texts.Join(IdentityMap(1001, range), " ")
+    expect(map == "0 1001 1 1 1002 500")
+}
+
+test "a single map names the host id once" {
+    expect(SingleMap(1001) == "0 1001 1\n")
+}
+
+test "the start directory stays inside the home" {
+    expect(GuestStartDirectory("/home/me", "/home/me/src") == "/home/me/src")
+    expect(GuestStartDirectory("/home/me", "/home/me") == "/home/me")
+    expect(GuestStartDirectory("/home/me", "/etc") == "/home/me")
+    expect(GuestStartDirectory("/home/me", "/home/meow") == "/home/me")
+    expect(GuestStartDirectory("/", "/etc") == "/")
+}
+
+test "entry flags follow the profile and the network choice" {
+    var config = DefaultConfig()
+    const user = Profile { Developer = false Name = "ush" }
+    const developer = Profile { Developer = true Name = "dsh" }
+    const plain = EntryFlags(config, user, false)
+    expect((plain & linux.NewUserNamespace()) != 0)
+    expect((plain & linux.NewProcessNamespace()) != 0)
+    expect((plain & linux.NewNetworkNamespace()) == 0)
+    expect((plain & linux.NewCgroupNamespace()) == 0)
+    expect((EntryFlags(config, user, true) & linux.NewNetworkNamespace()) != 0)
+    expect((EntryFlags(config, developer, false) & linux.NewCgroupNamespace()) != 0)
+    config.EnablePidNamespace = false
+    expect((EntryFlags(config, user, false) & linux.NewProcessNamespace()) == 0)
+}
+
+test "flags are read back as written and garbage is zero" {
+    expect(parseFlags("2080505856") == 2080505856)
+    expect(parseFlags("12a") == 0)
+}
+
+test "an argument vector ends every entry with a NUL byte" {
+    var list = texts.NewList()
+    list.Append("sh")
+    list.Append("-c")
+    expect(ArgumentVector(list) == "sh\0-c\0")
+}
+
+test "a session is written as JSON in the sessions folder" {
+    const scratch = Variable("TMPDIR") + "/ush-session-test"
+    var session = match NewSession(scratch) {
+        Ok(found): found
+        Err(reason): {
+            fail(reason)
+            return
+        }
+    }
+    SetSessionState(&session, "running")
+    const saved = fs.ReadTextSync(scratch + "/sessions/" + session.Id + ".json", 65536) else {
+        fail("session file missing")
+        return
+    }
+    expect(text.Contains(saved, "\"state\": \"running\""))
+    expect(text.ByteLen(session.Id) == 16)
+}
+
+test "the developer shell follows the image, the managed file and the opt-in" {
+    const scratch = Variable("TMPDIR") + "/ush-policy-test"
+    discard MakeTree(scratch, 448)
+    const files = PolicyFiles { Image = scratch + "/image" Managed = scratch + "/managed" }
+    discard linux.RemovePath(scratch + "/image")
+    discard linux.RemovePath(scratch + "/managed")
+    discard linux.RemovePath(scratch + "/dsh-opt-in")
+    expect(DeveloperPolicy(files) == "optin")
+    match EvaluateDeveloper(files, scratch) {
+        NotEnabled: pass()
+        _: fail("an unset opt-in must not allow dsh")
+    }
+    match SetDeveloperEnabled(files, scratch, true) {
+        Ok: pass()
+        Err(reason): fail(reason)
+    }
+    match EvaluateDeveloper(files, scratch) {
+        Allow: pass()
+        _: fail("the opt-in must allow dsh")
+    }
+    discard linux.WriteWhole(scratch + "/image", bytes.FromText("forbidden\n"))
+    match EvaluateDeveloper(files, scratch) {
+        Forbidden: pass()
+        _: fail("the image policy must win over the opt-in")
+    }
+    discard linux.WriteWhole(scratch + "/managed", bytes.FromText("enabled\n"))
+    expect(DeveloperPolicy(files) == "enabled")
+}
+
+test "a filesystem scope widens a plain read to the parent folder" {
+    const scope = SuggestScope("filesystem", "read:/home/me/notes/a.txt")
+    expect(scope.Resource == "read:/home/me/notes/")
+    expect(!scope.Exact)
+    expect(SuggestScope("filesystem", "write:/home/me/notes/a.txt").Exact)
+    expect(SuggestScope("filesystem", "read:/home/me/.ssh/id_rsa").Risk == "high")
+    expect(SuggestScope("filesystem", "read:/etc/passwd").Exact)
+}
+
+test "a network scope keeps scheme and authority" {
+    const scope = SuggestScope("network", "https://Example.org/path")
+    expect(scope.Resource == "https://example.org")
+    expect(SuggestScope("network", "example.org:443").Resource == "tcp://example.org:443")
+    expect(SuggestScope("network", "raw-socket").Exact)
+}
+
+test "a policy matches the longest scope and is saved and read back" {
+    const path = Variable("TMPDIR") + "/ush-policy-rules/policy.json"
+    discard linux.RemovePath(path)
+    var engine = LoadPolicy(path)
+    engine.Set("filesystem", "read:/home/me/", "allow")
+    engine.Set("filesystem", "read:/home/me/private/", "deny")
+    engine.Set("devdir", "/home/me/src", "allow")
+    engine.Set("lan", "local-network", "allow")
+    match engine.Check("filesystem", "read:/home/me/private/x") {
+        Some(decision): expect(decision == "deny")
+        None: fail("no decision")
+    }
+    match engine.Check("filesystem", "read:/home/me/notes") {
+        Some(decision): expect(decision == "allow")
+        None: fail("no decision")
+    }
+    match engine.Check("filesystem", "write:/home/me/notes") {
+        Some(decision): fail("a read scope matched a write")
+        None: pass()
+    }
+    match engine.Save() {
+        Ok: pass()
+        Err(reason): fail(reason)
+    }
+    const again = LoadPolicy(path)
+    expect(LanShared(again))
+    expect(TrustedDevDirs(again, false).Contains("/home/me/src"))
+    engine.Remove("lan", "local-network")
+    expect(!LanShared(engine))
+}
+
+test "a broker request and reply survive the line protocol" {
+    var request = NewBrokerRequest("RequestPermission")
+    request.Category = "filesystem"
+    request.Resource = "read:/home/me/a \"b\""
+    request.Enable = true
+    request.HasCpak = true
+    request.Cpak.Operation = "install"
+    request.Cpak.Flatpak = true
+    const line = RequestLine(request)
+    expect(text.EndsWith(line, "}\n"))
+    match ParseRequestLine(line) {
+        Some(back): {
+            expect(back.Method == "RequestPermission")
+            expect(back.Resource == "read:/home/me/a \"b\"")
+            expect(back.Enable)
+            expect(back.HasCpak && back.Cpak.Operation == "install" && back.Cpak.Flatpak)
+            expect(back.Session == "")
+        }
+        None: fail("request did not parse")
+    }
+    var response = EmptyResponse()
+    response.Decision = "allow_session"
+    response.UnlockCount = 3
+    response.Locked = true
+    expect(ResponseLine(EmptyResponse()) == "{}\n")
+    match ParseResponseLine(ResponseLine(response)) {
+        Some(back): {
+            expect(back.Decision == "allow_session")
+            expect(back.UnlockCount == 3)
+            expect(back.Locked && !back.Ok)
+        }
+        None: fail("response did not parse")
+    }
+}

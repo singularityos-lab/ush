@@ -1,0 +1,207 @@
+package ush
+
+import linux
+import std.format
+import std.fs
+import std.io
+import std.text
+import texts
+import ush.core
+
+fn main(args [String]) i32 {
+    var arguments = texts.NewList()
+    for value in args {
+        arguments.Append(value + "")
+    }
+    const self = linux.ReadLink("/proc/self/exe") else {
+        core.Complain("ush: cannot find its own executable\n")
+        return 1
+    }
+    const vector = core.ArgumentVector(withName(arguments))
+    const profile = core.ResolveProfile()
+    const stage = core.Stage()
+    if stage == "enter" return core.RunEntryStage(self, vector)
+    const loaded = core.LoadConfig()
+    var config = match loaded {
+        Ok(found): found
+        Err(reason): {
+            core.Complain("ush: config: " + reason + "\n")
+            return 1
+        }
+    }
+    if stage == "init" return core.RunInitStage(config, vector)
+    if stage == "shell" return core.RunShellStage(core.Variable("USH_CMD"), profile)
+    const admin = developerAdmin(arguments)
+    if admin != "" return runDeveloperAdmin(admin, config.StorageDir)
+    if profile.Developer {
+        const decision = core.EvaluateDeveloper(core.SystemPolicyFiles(), config.StorageDir)
+        match decision {
+            Forbidden: {
+                core.Complain("dsh: developer shell is disabled by device policy\n")
+                return 1
+            }
+            NotEnabled: {
+                core.Complain("dsh: developer shell is not enabled.\n")
+                core.Complain("     enable it with:  ush dsh enable\n")
+                return 1
+            }
+            Allow: {}
+        }
+    }
+    runParent(config, profile, self, vector, arguments)
+}
+
+fn withName(arguments texts.List) texts.List {
+    var named = texts.NewList()
+    named.Append(text.Copy(linux.InvokedAs()))
+    var index = 0
+    while index < arguments.Len() {
+        named.Append(text.Copy(arguments.At(index)))
+        index += 1
+    }
+    named
+}
+
+fn commandOf(arguments texts.List) Result<String, String> {
+    var script = ""
+    var index = 0
+    while index < arguments.Len() {
+        const argument = arguments.At(index)
+        index += 1
+        if argument == "-c" {
+            if index >= arguments.Len() return .Err("-c needs a command")
+            return .Ok(text.Copy(arguments.At(index)))
+        }
+        if argument == "-v" || argument == "--verbose" {
+            discard linux.SetEnvironment("USH_VERBOSE", "1")
+            continue
+        }
+        if script == "" && !text.StartsWith(argument, "-") {
+            script = text.Copy(argument)
+        }
+    }
+    if script == "" return .Ok("")
+    const content = fs.ReadTextSync(script, 16777216) else {
+        return .Err("cannot read script " + script)
+    }
+    .Ok(content)
+}
+
+fn runParent(
+    config core.Config,
+    profile core.Profile,
+    self String,
+    vector String,
+    arguments texts.List
+) i32 {
+    const command = match commandOf(arguments) {
+        Ok(found): found
+        Err(reason): {
+            core.Complain(profile.Name + ": " + reason + "\n")
+            return 2
+        }
+    }
+    if !core.MakeTree(config.StorageDir, 448) {
+        core.Complain("ush: cannot create " + config.StorageDir + "\n")
+        return 1
+    }
+    var session = match core.NewSession(config.StorageDir) {
+        Ok(found): found
+        Err(reason): {
+            core.Complain("ush: session: " + reason + "\n")
+            return 1
+        }
+    }
+    const user = linux.UserId()
+    const group = linux.GroupId()
+    var runtime = core.Variable("XDG_RUNTIME_DIR")
+    if runtime == "" {
+        runtime = "/run/user/" + format.U32(user)
+    }
+    discard linux.SetEnvironment("USH_CMD", command)
+    discard linux.SetEnvironment("USH_SESSION_ID", session.Id)
+    discard linux.SetEnvironment("USH_STORAGE_DIR", config.StorageDir)
+    discard linux.SetEnvironment("USH_LOG_LEVEL", config.LogLevel)
+    discard linux.SetEnvironment("USH_HOST_UID", format.U32(user))
+    discard linux.SetEnvironment("USH_HOST_GID", format.U32(group))
+    discard linux.SetEnvironment("USH_HOST_RUNTIME_DIR", runtime)
+    match linux.ReadLink("/proc/self/cwd") {
+        Ok(found): {
+            discard linux.SetEnvironment("USH_START_CWD", found)
+        }
+        Err(error): {}
+    }
+    const motd = match fs.ReadTextSync("/etc/ush/motd", 65536) {
+        Ok(found): found
+        Err(error): ""
+    }
+    if motd != "" {
+        discard linux.SetEnvironment("USH_MOTD", motd)
+    }
+    var name = core.Variable("USER")
+    if name == "" {
+        name = core.Variable("LOGNAME")
+    }
+    const entry = core.Entry {
+        Flags = core.EntryFlags(config, profile, false)
+        SubordinateUsers = core.LookupSubordinate("/etc/subuid", name, user)
+        SubordinateGroups = core.LookupSubordinate("/etc/subgid", name, user)
+        HostUser = user
+        HostGroup = group
+    }
+    linux.IgnoreSignal(2)
+    linux.IgnoreSignal(3)
+    const started = core.StartEntry(entry, self, vector)
+    if started.Failure != "" {
+        core.Complain("ush: " + started.Failure + "\n")
+        if started.Process > 0 {
+            discard linux.Signal(started.Process, 9)
+            discard linux.WaitFor(started.Process)
+        }
+        core.SetSessionState(&session, "stopped")
+        return 1
+    }
+    core.SetSessionState(&session, "running")
+    const ended = linux.WaitFor(started.Process) else {
+        core.SetSessionState(&session, "stopped")
+        return 1
+    }
+    core.SetSessionState(&session, "stopped")
+    core.StatusOf(ended)
+}
+
+fn developerAdmin(arguments texts.List) String {
+    const verbs = texts.Fields("enable disable status")
+    const invoked = core.BaseName(linux.InvokedAs())
+    if invoked == "dsh" && arguments.Len() >= 1 && verbs.Contains(arguments.At(0)) {
+        return text.Copy(arguments.At(0))
+    }
+    if arguments.Len() >= 2 && arguments.At(0) == "dsh" && verbs.Contains(arguments.At(1)) {
+        return text.Copy(arguments.At(1))
+    }
+    ""
+}
+
+fn runDeveloperAdmin(verb String, storageDir String) i32 {
+    const files = core.SystemPolicyFiles()
+    if verb == "status" {
+        const enabled = match core.EvaluateDeveloper(files, storageDir) {
+            Allow: "true"
+            Forbidden: "false"
+            NotEnabled: "false"
+        }
+        discard io.WriteStdoutText("policy:  " + core.DeveloperPolicy(files) + "\n")
+        discard io.WriteStdoutText("enabled: " + enabled + "\n")
+        return 0
+    }
+    match core.SetDeveloperEnabled(files, storageDir, verb == "enable") {
+        Ok: {
+            discard io.WriteStdoutText("dsh: developer shell " + verb + "d\n")
+            0
+        }
+        Err(reason): {
+            core.Complain("dsh: " + reason + "\n")
+            1
+        }
+    }
+}

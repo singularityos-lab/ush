@@ -1,0 +1,29 @@
+package ush.core
+
+import linux
+import std.text
+import texts
+
+struct Profile {
+    Developer bool
+    Name String
+}
+
+fn ResolveProfile() Profile {
+    var chosen = Variable("USH_PROFILE")
+    if chosen == "" {
+        chosen = "user"
+        if BaseName(linux.InvokedAs()) == "dsh" {
+            chosen = "dev"
+        }
+        discard linux.SetEnvironment("USH_PROFILE", chosen)
+    }
+    if chosen == "dev" return Profile { Developer = true Name = "dsh" }
+    Profile { Developer = false Name = "ush" }
+}
+
+fn BaseName(path String) String {
+    const parts = texts.Split(path, 47)
+    if parts.Len() == 0 return text.Copy(path)
+    parts.At(parts.Len() - 1)
+}

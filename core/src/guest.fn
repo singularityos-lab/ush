@@ -1,0 +1,142 @@
+package ush.core
+
+import linux
+import std.io
+import std.text
+import texts
+
+fn RunInitStage(config Config, arguments String) i32 {
+    const profile = ResolveProfile()
+    discard linux.SetEnvironment(StageVariable(), "")
+    discard linux.SetHostName("ush-guest")
+    var storage = Variable("USH_STORAGE_DIR")
+    if storage == "" {
+        storage = text.Copy(config.StorageDir)
+    }
+    const session = Variable("USH_SESSION_ID")
+    const home = HomeDirectory()
+    const guest = GuestFs {
+        Root = "/tmp/ush-root-" + session
+        LayerDir = storage + "/layers"
+        SessionId = session
+        RuntimeDir = Variable("USH_HOST_RUNTIME_DIR")
+        HomeDir = text.Copy(home)
+        Developer = profile.Developer
+    }
+    const failure = SetupGuest(guest)
+    if failure != "" {
+        Complain("ush: guest filesystem: " + failure + "\n")
+        return 1
+    }
+    EnterStartDirectory(home, Variable("USH_START_CWD"))
+    discard linux.SetEnvironment(StageVariable(), "shell")
+    var program = linux.NewProgram("/proc/self/exe", arguments)
+    program.Environment = linux.Environment()
+    program.Input = 0
+    program.Output = 1
+    program.Error = 2
+    const shell = linux.Start(program) else error {
+        Complain("ush: cannot start the guest shell: " + linux.Describe(error) + "\n")
+        return 1
+    }
+    Supervise(shell)
+}
+
+fn Supervise(shell i32) i32 {
+    while true {
+        const ended = linux.WaitFor(-1) else {
+            return 1
+        }
+        if ended.Process == shell return StatusOf(ended)
+    }
+    1
+}
+
+fn EnterStartDirectory(home String, start String) void {
+    var chosen = GuestStartDirectory(home, start)
+    if chosen == "" {
+        chosen = "/"
+    }
+    match linux.ChangeDirectory(chosen) {
+        Ok: {
+            return
+        }
+        Err(error): {}
+    }
+    if home != "" {
+        match linux.ChangeDirectory(home) {
+            Ok: {
+                return
+            }
+            Err(error): {}
+        }
+    }
+    discard linux.ChangeDirectory("/")
+}
+
+fn GuestStartDirectory(home String, start String) String {
+    const cleanHome = texts.CleanPath(home)
+    if cleanHome == "" || cleanHome == "." || cleanHome == "/" return "/"
+    const cleanStart = texts.CleanPath(start)
+    if cleanStart == cleanHome || text.StartsWith(cleanStart, cleanHome + "/") return cleanStart
+    cleanHome
+}
+
+fn RunShellStage(command String, profile Profile) i32 {
+    discard linux.SetEnvironment(StageVariable(), "")
+    discard linux.SetEnvironment("SHELL", "/usr/bin/fnsh")
+    if command != "" {
+        const compact = linux.FindProgram("fnsh-sh-compact")
+        if compact == "" {
+            Complain("ush: fnsh-sh-compact is not installed, cannot run -c\n")
+            return 127
+        }
+        var vector = texts.NewList()
+        vector.Append("sh")
+        vector.Append("-c")
+        vector.Append(text.Copy(command))
+        const failed = linux.Execute(compact, ArgumentVector(vector))
+        Complain("ush: cannot run fnsh-sh-compact: " + linux.Describe(failed) + "\n")
+        return 127
+    }
+    const fnsh = linux.FindProgram("fnsh")
+    if fnsh == "" {
+        Complain("ush: fnsh is not installed\n")
+        return 127
+    }
+    if linux.IsTerminal(0) {
+        PrintBanner(profile)
+    }
+    var vector = texts.NewList()
+    vector.Append("fnsh")
+    const failed = linux.Execute(fnsh, ArgumentVector(vector))
+    Complain("ush: cannot run fnsh: " + linux.Describe(failed) + "\n")
+    127
+}
+
+fn PrintBanner(profile Profile) void {
+    const motd = texts.Trim(Variable("USH_MOTD"))
+    if motd != "" {
+        discard io.WriteStdoutText("\n" + motd + "\n\n")
+        return
+    }
+    const session = paint("2", "session " + Variable("USH_SESSION_ID"))
+    if profile.Developer {
+        discard io.WriteStdoutText("\n" + paint("1;38;5;202", "dsh") + "  " + session + "\n")
+        const warning = paint("1;38;5;202", "NOT a security sandbox")
+        const notice = ": code you run here has a real dev machine.\n\n"
+        discard io.WriteStdoutText("  " + warning + notice)
+        return
+    }
+    discard io.WriteStdoutText("\n" + paint("1;34", "ush") + "  " + session + "\n")
+    const install = paint("1", "pkg install <name>")
+    discard io.WriteStdoutText("  Use " + install + " to install software.\n\n")
+}
+
+fn paint(code String, value String) String {
+    escape() + "[" + code + "m" + value + escape() + "[0m"
+}
+
+fn escape() String {
+    texts.FromCode(27)
+}

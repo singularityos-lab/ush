@@ -1,0 +1,79 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.text
+import std.time
+import texts
+
+struct Session {
+    Id String
+    Process u32
+    State String
+    CreatedAt i64
+    SessionsDir String
+}
+
+fn NewSession(storageDir String) Result<Session, String> {
+    const random = linux.RandomBytes(8) else {
+        return .Err("cannot read random bytes for the session id")
+    }
+    const created = i64.From(time.Now().Unix()) else {
+        return .Err("the clock is out of range")
+    }
+    const session = Session {
+        Id = texts.Hex(random)
+        Process = linux.Process()
+        State = "starting"
+        CreatedAt = created
+        SessionsDir = storageDir + "/sessions"
+    }
+    match SaveSession(session) {
+        Ok: {}
+        Err(reason): {
+            return .Err(reason)
+        }
+    }
+    .Ok(session)
+}
+
+fn SetSessionState(&session Session, state String) void {
+    session.State = text.Copy(state)
+    discard SaveSession(session)
+}
+
+fn SaveSession(session Session) Result<void, String> {
+    discard MakeTree(session.SessionsDir, 448)
+    const document = "{\n  \"id\": " + texts.JSONText(session.Id) + ",\n  \"pid\": " +
+        format.U32(session.Process) + ",\n  \"state\": " + texts.JSONText(session.State) +
+        ",\n  \"created_at\": " + format.I64(session.CreatedAt) + ",\n  \"storage_dir\": " +
+        texts.JSONText(session.SessionsDir) + "\n}\n"
+    const path = session.SessionsDir + "/" + session.Id + ".json"
+    match linux.WriteWhole(path, bytes.FromText(document)) {
+        Ok: {
+            discard linux.ChangeMode(path, 384)
+            .Ok
+        }
+        Err(error): .Err("cannot write " + path + ": " + linux.Describe(error))
+    }
+}
+
+fn MakeTree(path String, mode u32) bool {
+    if path == "" || path == "/" return true
+    const exists = match fs.Exists(path) {
+        Ok(found): found
+        Err(error): false
+    }
+    if exists return true
+    const parent = texts.CleanPath(path + "/..")
+    if !MakeTree(parent, mode) return false
+    match linux.MakeDirectory(path, mode) {
+        Ok: true
+        Err(error): match error {
+            Exists: true
+            _: false
+        }
+    }
+}

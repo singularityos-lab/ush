@@ -4,10 +4,10 @@ target linux
 package busservice 0.1.19 sha256:95ff08469ba3596fe3ae7de2028a9bf568a776737fa28aa00287cc03613b6905 registry foundation
 package dbus 0.1.5 sha256:4a293f8a0a83c1b7ca9c9552c761ed0262fdcc1f66b1312820505d4a04635fe2 registry foundation
 package gvariant 0.1.0 sha256:6de2c087fd8ac6aabe8d37d7dd351dd8505e810bab2d8396795822b7928d3902 registry foundation
-package linux 0.2.9 sha256:328778363892fa0d2a1188b2a1e64a8ac4ab985d1b97ffef3e440cf602d11099 registry foundation
+package linux 0.2.11 sha256:275fa24420b06957e53f8da96eced87826951451a2d62929b46aa353628f0832 registry foundation
 package reals 0.1.4 sha256:ff4baa3e7e3e3c7e963f0d016fac9bfda77aea7fbc4105cd24ccb1773ed8786c registry foundation
 package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
-package ush.core 0.2.0 sha256:e8a86782c1354442b0357b0290fcd1a2a6c558fe7d299cca9093e350f1bceebf path ../core
+package ush.core 0.2.0 sha256:ca8fcc83b59a506f810bab6af7662be01cfbadd1003089a54d0be6eb1a396f02 path ../core
 edge busservice dbus
 edge busservice linux
 edge busservice texts

@@ -7,6 +7,10 @@ import texts
 import ush.core
 
 fn main() i32 {
+    match linux.DenyDumping() {
+        Ok: {}
+        Err(error): Note("deny dumping: " + linux.Describe(error))
+    }
     const signals = linux.WatchSignals("2 15") else error {
         Note("watch signals: " + linux.Describe(error))
         return 1

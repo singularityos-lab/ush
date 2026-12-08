@@ -3,7 +3,6 @@ package ush.core
 import linux
 import std.bytes
 import std.format
-import std.text
 import texts
 
 test "a jail profile reads its grants and network" {

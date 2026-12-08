@@ -1498,25 +1498,23 @@ func (g *GuestFS) bindAbsoluteWayland() {
 	}
 }
 
+// shimBwrap makes ush answer as bwrap from /run/ush/bin, first in the dev
+// guest's PATH, so the guest's own bubblewrap starts without ambient caps.
 func (g *GuestFS) shimBwrap() {
 	self, err := os.Executable()
-	if err != nil || !statExists("/usr/bin/bwrap") {
+	if err != nil {
 		return
 	}
-	real := filepath.Join(g.GuestRoot, "run", "ush", "bwrap")
-	if err := os.MkdirAll(filepath.Dir(real), 0o755); err != nil {
+	shim := filepath.Join(g.GuestRoot, "run", "ush", "bin", "bwrap")
+	if err := os.MkdirAll(filepath.Dir(shim), 0o755); err != nil {
 		return
 	}
-	if f, err := os.OpenFile(real, os.O_CREATE, 0o755); err == nil {
+	if f, err := os.OpenFile(shim, os.O_CREATE, 0o755); err == nil {
 		f.Close()
 	} else {
 		return
 	}
-	if err := bindMount("/usr/bin/bwrap", real, true); err != nil {
-		ushlog.Warn("fs: cannot expose the real bwrap", "err", err)
-		return
-	}
-	if err := bindMount(self, filepath.Join(g.GuestRoot, "usr", "bin", "bwrap"), true); err != nil {
+	if err := bindMount(self, shim, true); err != nil {
 		ushlog.Warn("fs: cannot install the bwrap shim", "err", err)
 	}
 }

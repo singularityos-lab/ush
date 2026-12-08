@@ -1026,6 +1026,9 @@ func runGuestShell(storageDir, sessionID, homeDir string) error {
 	}
 
 	pkg.ApplyEnvironments()
+	if os.Getenv("USH_PROFILE") == "dev" {
+		os.Setenv("PATH", withBwrapShim(os.Getenv("PATH")))
+	}
 
 	// Start the shell.
 	ctx, cancel := context.WithCancel(context.Background())

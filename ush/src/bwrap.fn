@@ -1,0 +1,59 @@
+package ush
+
+import linux
+import std.text
+import texts
+import ush.core
+
+// Runs the guest's own bubblewrap for `bwrap` in the guest tools folder.
+// Every guest process holds ambient capabilities, and bubblewrap refuses to
+// start with them, so they are cleared first.
+fn RunBwrap(arguments texts.List) i32 {
+    const self = linux.ReadLink("/proc/self/exe") else {
+        core.Complain("bwrap: cannot find its own executable\n")
+        return 127
+    }
+    const real = guestBwrap(core.GuestToolsFolder(self))
+    if real == "" {
+        core.Complain("bwrap: not installed; install it with: pkg install bubblewrap\n")
+        return 127
+    }
+    // SAFETY: PR_CAP_AMBIENT with PR_CAP_AMBIENT_CLEAR_ALL takes only integers.
+    unsafe {
+        discard syscall("prctl", 47, 4, 0, 0, 0)
+    }
+    var vector = texts.NewList()
+    vector.Append("bwrap")
+    var index = 0
+    while index < arguments.Len() {
+        vector.Append(text.Copy(arguments.At(index)))
+        index += 1
+    }
+    const failed = linux.ExecuteWith(real, core.ArgumentVector(vector), linux.Environment())
+    core.Complain("bwrap: " + linux.Describe(failed) + "\n")
+    1
+}
+
+// The first bwrap in PATH outside the guest tools folder that is not ush.
+fn guestBwrap(tools String) String {
+    const folders = texts.Split(core.Variable("PATH"), 58)
+    var index = 0
+    while index < folders.Len() {
+        const folder = folders.At(index)
+        index += 1
+        if folder == "" || folder == tools continue
+        const candidate = folder + "/bwrap"
+        if runnableFile(candidate) && !linux.SameFile(candidate, "/proc/self/exe") {
+            return candidate
+        }
+    }
+    ""
+}
+
+fn runnableFile(path String) bool {
+    const found = linux.Status(path)
+    match found {
+        Ok(status): status.IsRegular() && status.IsExecutable()
+        Err(_): false
+    }
+}

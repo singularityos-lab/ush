@@ -14,12 +14,7 @@ fn main(args [String]) i32 {
         arguments.Append(value + "")
     }
     const tool = toolOf(arguments)
-    if tool == "perm" return RunPerm(toolArguments(arguments))
-    if tool == "--open-uri" return RunOpenURI(toolArguments(arguments))
-    if tool == "cpak" return RunCpak(toolArguments(arguments))
-    if tool == "run" return core.RunInJail(toolArguments(arguments))
-    if tool == "restart" return core.RunRestart()
-    if tool == "become-dsh" return core.RunBecomeDeveloper(toolArguments(arguments))
+    if tool != "" return runTool(tool, toolArguments(arguments))
     const self = linux.ReadLink("/proc/self/exe") else {
         core.Complain("ush: cannot find its own executable\n")
         return 1
@@ -58,10 +53,21 @@ fn main(args [String]) i32 {
     runParent(config, profile, self, vector, arguments)
 }
 
+fn runTool(tool String, arguments texts.List) i32 {
+    if tool == "perm" return RunPerm(arguments)
+    if tool == "--open-uri" return RunOpenURI(arguments)
+    if tool == "cpak" return RunCpak(arguments)
+    if tool == "run" return core.RunInJail(arguments)
+    if tool == "restart" return core.RunRestart()
+    if tool == "become-dsh" return core.RunBecomeDeveloper(arguments)
+    RunBwrap(arguments)
+}
+
 fn guestTool(invoked String) String {
     if core.Variable("USH_GUEST_INIT") == "" return ""
     if invoked == "restart" return "restart"
     if invoked == "dsh" return "become-dsh"
+    if invoked == "bwrap" return "bwrap"
     ""
 }
 

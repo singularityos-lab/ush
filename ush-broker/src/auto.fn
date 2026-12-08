@@ -73,7 +73,7 @@ struct AutoDecider {
         rule i32
     ) void {
         if self.LogPath == "" return
-        var line = "{\"ts\":" + texts.JSONText(TimeStamp(nowLocal())) + ",\"kind\":" +
+        var line = "{\"ts\":" + texts.JSONText(core.TimeStamp(core.NowLocal())) + ",\"kind\":" +
             texts.JSONText(kind) + ",\"category\":" + texts.JSONText(category) + ",\"resource\":" +
             texts.JSONText(resource)
         if reason != "" {

@@ -1,12 +1,10 @@
-package ush.broker
+package ush.core
 
 import linux
-import std.format
-import std.text
 import std.time
-import ush.core
 
-fn nowLocal() linux.LocalTime {
+// The time now in the system time zone.
+fn NowLocal() linux.LocalTime {
     const seconds = match i64.From(time.Now().Unix()) {
         Ok(found): found
         Err(problem): 0
@@ -26,11 +24,13 @@ fn nowLocal() linux.LocalTime {
     }
 }
 
+// Writes a day as 2026-12-08.
 fn DayStamp(moment linux.LocalTime) String {
-    core.PadNumber(moment.Year, 4) + "-" + core.PadNumber(moment.Month, 2) + "-" +
-        core.PadNumber(moment.Day, 2)
+    PadNumber(moment.Year, 4) + "-" + PadNumber(moment.Month, 2) + "-" +
+        PadNumber(moment.Day, 2)
 }
 
+// Writes a moment in RFC 3339 with its offset.
 fn TimeStamp(moment linux.LocalTime) String {
     var offset = moment.Offset
     var sign = "+"
@@ -38,9 +38,9 @@ fn TimeStamp(moment linux.LocalTime) String {
         sign = "-"
         offset = 0 - offset
     }
-    const clock = core.PadNumber(moment.Hour, 2) + ":" + core.PadNumber(moment.Minute, 2) + ":" +
-        core.PadNumber(moment.Second, 2)
-    const hours = core.PadNumber(offset / 3600, 2)
-    const zone = sign + hours + ":" + core.PadNumber(offset % 3600 / 60, 2)
+    const clock = PadNumber(moment.Hour, 2) + ":" + PadNumber(moment.Minute, 2) + ":" +
+        PadNumber(moment.Second, 2)
+    const hours = PadNumber(offset / 3600, 2)
+    const zone = sign + hours + ":" + PadNumber(offset % 3600 / 60, 2)
     DayStamp(moment) + "T" + clock + zone
 }

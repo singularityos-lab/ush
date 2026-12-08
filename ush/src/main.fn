@@ -13,6 +13,7 @@ fn main(args [String]) i32 {
     for value in args {
         arguments.Append(value + "")
     }
+    if noOpTool(core.BaseName(linux.InvokedAs())) return 0
     const tool = toolOf(arguments)
     if tool != "" return runTool(tool, toolArguments(arguments))
     const self = linux.ReadLink("/proc/self/exe") else {
@@ -60,7 +61,12 @@ fn runTool(tool String, arguments texts.List) i32 {
     if tool == "run" return core.RunInJail(arguments)
     if tool == "restart" return core.RunRestart()
     if tool == "become-dsh" return core.RunBecomeDeveloper(arguments)
+    if tool == "--bake-tools" return bakeTools(arguments)
     RunBwrap(arguments)
+}
+
+fn noOpTool(invoked String) bool {
+    invoked == "ldconfig" || invoked == "shadowconfig"
 }
 
 fn guestTool(invoked String) String {
@@ -80,7 +86,24 @@ fn toolOf(arguments texts.List) String {
     if arguments.Len() >= 1 && arguments.At(0) == "--open-uri" return "--open-uri"
     if arguments.Len() >= 1 && arguments.At(0) == "cpak" return "cpak"
     if arguments.Len() >= 1 && arguments.At(0) == "run" return "run"
+    if arguments.Len() >= 2 && arguments.At(0) == "--bake-tools" {
+        return "--bake-tools"
+    }
     ""
+}
+
+fn bakeTools(arguments texts.List) i32 {
+    var machine = linux.Machine()
+    if arguments.Len() == 3 && arguments.At(1) == "--arch" {
+        machine = text.Copy(arguments.At(2))
+    }
+    match core.BakeToolsInto(arguments.At(0), machine) {
+        Ok: 0
+        Err(reason): {
+            core.Complain("ush: " + reason + "\n")
+            1
+        }
+    }
 }
 
 fn toolArguments(arguments texts.List) texts.List {
@@ -152,6 +175,14 @@ fn runParent(
         core.Complain("ush: cannot create " + config.StorageDir + "\n")
         return 1
     }
+    match core.EnsureApt() {
+        Ok: {}
+        Err(reason): core.Complain(
+            "ush: apt bootstrap failed, pkg install will not work: " +
+                reason + "\n"
+        )
+    }
+    discard linux.SetEnvironment("USH_TOOLS_DIR", core.ToolsDir())
     var session = match core.NewSession(config.StorageDir) {
         Ok(found): found
         Err(reason): {

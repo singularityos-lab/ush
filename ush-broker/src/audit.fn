@@ -49,13 +49,13 @@ fn AuditLine(entry AuditEntry, stamp String) String {
 }
 
 fn WriteAudit(folder String, entry AuditEntry) void {
-    const moment = nowLocal()
+    const moment = core.NowLocal()
     if !core.MakeTree(folder, 448) return
-    const path = folder + "/" + DayStamp(moment) + ".jsonl"
+    const path = folder + "/" + core.DayStamp(moment) + ".jsonl"
     const flags = linux.WriteOnlyFlag() | linux.CreateFlag() | linux.AppendFlag()
     const descriptor = linux.OpenFile(path, flags, 384) else {
         return
     }
-    discard linux.WriteAll(descriptor, bytes.FromText(AuditLine(entry, TimeStamp(moment))))
+    discard linux.WriteAll(descriptor, bytes.FromText(AuditLine(entry, core.TimeStamp(moment))))
     linux.CloseDescriptor(descriptor)
 }

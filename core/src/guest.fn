@@ -22,6 +22,7 @@ fn RunInitStage(config Config, arguments String) i32 {
         SessionId = session
         RuntimeDir = Variable("USH_HOST_RUNTIME_DIR")
         HomeDir = text.Copy(home)
+        ToolsDir = Variable("USH_TOOLS_DIR")
         Developer = profile.Developer
     }
     const failure = SetupGuest(guest)

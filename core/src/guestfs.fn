@@ -12,6 +12,7 @@ struct GuestFs {
     SessionId String
     RuntimeDir String
     HomeDir String
+    ToolsDir String
     Developer bool
 
     fn at(self, path String) String {
@@ -21,7 +22,7 @@ struct GuestFs {
 
 fn SetupGuest(guest GuestFs) String {
     const steps = texts.Fields(
-        "dirs private tmp systemd system etc var home devices runtime pivot"
+        "dirs private tmp systemd system etc var home pkg usr devices runtime exec pivot"
     )
     var index = 0
     while index < steps.Len() {
@@ -45,11 +46,21 @@ fn guestStep(guest GuestFs, step String) String {
     if step == "etc" return guestEtc(guest)
     if step == "var" return guestVar(guest)
     if step == "home" return guestHome(guest)
+    guestLateStep(guest, step)
+}
+
+fn guestLateStep(guest GuestFs, step String) String {
+    if step == "pkg" return guestPkgLayer(guest)
+    if step == "usr" {
+        guestBash(guest, guestUsr(guest))
+        return ""
+    }
     if step == "devices" {
         guestDevices(guest)
         return ""
     }
     if step == "runtime" return guestRuntime(guest)
+    if step == "exec" return guestExec(guest)
     if step == "pivot" return guestPivot(guest)
     "unknown step"
 }

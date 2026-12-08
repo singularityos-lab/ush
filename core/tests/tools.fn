@@ -1,0 +1,118 @@
+package ush.core
+
+import compress
+import linux
+import std.bytes
+import std.fs
+
+fn testdata(name String) own bytes.Bytes {
+    const read = fs.ReadBytesSync("testdata/" + name, 1048576) else {
+        return bytes.FromText("")
+    }
+    read
+}
+
+fn scratch(name String) String {
+    const base = Variable("TMPDIR")
+    if base == "" return "/tmp/" + name
+    base + "/" + name
+}
+
+test "a Packages index gives the pool path of a package" {
+    const index = "Package: apt\nVersion: 2.6\nFilename: pool/main/a/apt/apt_2.6_amd64.deb\n\n" +
+        "Package: dpkg\nFilename: pool/main/d/dpkg/dpkg_1.21_amd64.deb\n"
+    expect(PackageFilename(index, "apt") == "pool/main/a/apt/apt_2.6_amd64.deb")
+    expect(PackageFilename(index, "dpkg") == "pool/main/d/dpkg/dpkg_1.21_amd64.deb")
+    expect(PackageFilename(index, "bash") == "")
+}
+
+test "ar member names and sizes read as dpkg writes them" {
+    expect(memberName("data.tar.xz/    ") == "data.tar.xz")
+    expect(memberName("debian-binary   ") == "debian-binary")
+    expect(decimalOf("1234") == 1234)
+    expect(decimalOf("") == 0)
+}
+
+test "a .deb unpacks its data into the directory" {
+    const directory = scratch("ush-core-deb")
+    discard fs.RemoveTree(directory, 4096, 32)
+    const unpacked = ExtractDeb(testdata("sample.deb"), directory)
+    match unpacked {
+        Ok: {}
+        Err(why): panic(why)
+    }
+    const tool = fs.ReadTextSync(directory + "/usr/bin/tool", 4096) else {
+        panic("tool missing")
+    }
+    expect(tool == "#!/bin/true\n")
+    const runnable = fs.IsExecutable(directory + "/usr/bin/tool") else {
+        panic("mode")
+    }
+    expect(runnable)
+    const target = linux.ReadLink(directory + "/usr/bin/alias") else {
+        panic("link missing")
+    }
+    expect(target == "tool")
+    expect(Exists(directory + "/usr/share/doc/note"))
+    discard fs.RemoveTree(directory, 4096, 32)
+}
+
+test "a tar entry that climbs out of the directory is skipped" {
+    const directory = scratch("ush-core-escape/inner")
+    discard fs.RemoveTree(scratch("ush-core-escape"), 4096, 32)
+    discard MakeTree(directory, 493)
+    const plain = compress.Decompress(.Xz, testdata("escape.tar.xz"), 65536) else {
+        panic("xz")
+    }
+    const unpacked = ExtractTarInto(plain, directory)
+    match unpacked {
+        Ok: {}
+        Err(why): panic(why)
+    }
+    expect(!Exists(scratch("ush-core-escape/escape")))
+    discard fs.RemoveTree(scratch("ush-core-escape"), 4096, 32)
+}
+
+test "a file that is not a .deb is refused" {
+    match ExtractDeb(bytes.FromText("hello"), scratch("ush-core-none")) {
+        Ok: expect(false)
+        Err(why): expect(why == "not a valid ar archive")
+    }
+}
+
+test "Debian names its architectures" {
+    expect(debianFor("x86_64") == "amd64")
+    expect(debianFor("aarch64") == "arm64")
+    expect(debianFor("riscv64") == "")
+}
+
+test "the shim source matches the native file" {
+    const native = fs.ReadTextSync("../native/ush-chown-shim.c", 1048576) else {
+        panic("native shim missing")
+    }
+    expect(ShimSource() == native)
+}
+
+test "a package whose name begins another is not mistaken for it" {
+    const index = "Package: apt-utils\nFilename: pool/u.deb\n\nPackage: apt\nFilename: pool/a.deb\n"
+    expect(PackageFilename(index, "apt") == "pool/a.deb")
+    expect(PackageFilename(index, "apt-utils") == "pool/u.deb")
+}
+
+test "the package tree mirrors the folder links of the image" {
+    const base = scratch("ush-core-mirror")
+    discard fs.RemoveTree(base, 4096, 32)
+    discard MakeTree(base + "/usr/bin", 493)
+    discard linux.SymbolicLink("bin", base + "/usr/sbin")
+    discard MakeTree(base + "/pkg/sbin", 493)
+    discard linux.WriteWhole(base + "/pkg/sbin/tool", bytes.FromText("x"))
+    MirrorUsrLinks(base + "/usr", base + "/pkg")
+    const target = linux.ReadLink(base + "/pkg/sbin") else {
+        panic("sbin is not a link")
+    }
+    expect(target == "bin")
+    expect(Exists(base + "/pkg/bin/tool"))
+    MirrorUsrLinks(base + "/usr", base + "/pkg")
+    expect(Exists(base + "/pkg/sbin/tool"))
+    discard fs.RemoveTree(base, 4096, 32)
+}

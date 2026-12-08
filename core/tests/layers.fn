@@ -1,5 +1,6 @@
 package ush.core
 
+import linux
 import texts
 
 test "the manifest is written as the Go ush writes it" {
@@ -17,4 +18,19 @@ test "a manifest lists its packages in order" {
         return
     }
     expect(listed.Len() == 2 && listed.At(0) == "x" && listed.At(1) == "y")
+}
+
+test "an ephemeral layer is created and removed" {
+    var base = Variable("TMPDIR")
+    if base == "" {
+        base = "/tmp"
+    }
+    const manager = NewLayerManager(base + "/ush-core-layers")
+    const made = manager.NewEphemeral("s1") else {
+        panic("no layer")
+    }
+    expect(IsDirectory(made.UpperDir) && IsDirectory(made.WorkDir))
+    discard linux.MakeDirectory(made.UpperDir + "/deep", 493)
+    manager.RemoveEphemeral("s1")
+    expect(!Exists(base + "/ush-core-layers/layers/ephemeral/s1"))
 }

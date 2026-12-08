@@ -39,7 +39,7 @@ struct LayerManager {
     fn RemoveEphemeral(self, session String) void {
         // A layer already gone, or one that cannot be read, has nothing
         // left to remove.
-        discard fs.RemoveTree(self.BaseDir + "/ephemeral/" + session, 1048576, 256)
+        discard fs.RemoveTree(self.BaseDir + "/ephemeral/" + session, 1048576, 128)
     }
 
     // Copies a session's ephemeral files into the persistent layer.

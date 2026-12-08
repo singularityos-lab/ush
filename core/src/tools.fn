@@ -1,0 +1,528 @@
+package ush.core
+
+import compress
+import download
+import flate
+import linux
+import std.bytes
+import std.text
+import tar
+import texts
+
+// Where the image ships the apt and dpkg the guest uses.
+fn SystemToolsDir() String {
+    "/usr/share/ush/tools"
+}
+
+// The apt and dpkg a user downloaded on the first run.
+fn UserToolsDir() String {
+    const home = Variable("HOME")
+    if home == "" return "/tmp/ush-tools"
+    home + "/.local/share/ush/tools"
+}
+
+// Picks the tools tree: the image's when it holds apt-get, the user's
+// otherwise.
+fn ToolsDir() String {
+    if Exists(SystemToolsDir() + "/usr/bin/apt-get") return SystemToolsDir()
+    UserToolsDir()
+}
+
+// Finds apt-get, or gives an empty text.
+fn AptGetPath() String {
+    findTool("apt-get")
+}
+
+// Finds dpkg, or gives an empty text.
+fn DpkgPath() String {
+    findTool("dpkg")
+}
+
+fn findTool(name String) String {
+    const user = UserToolsDir()
+    var candidates = texts.NewList()
+    candidates.Append(SystemToolsDir() + "/usr/bin/" + name)
+    candidates.Append(SystemToolsDir() + "/bin/" + name)
+    candidates.Append(user + "/usr/bin/" + name)
+    candidates.Append(user + "/bin/" + name)
+    candidates.Append("/usr/local/bin/" + name)
+    candidates.Append("/usr/bin/" + name)
+    candidates.Append("/bin/" + name)
+    var index = 0
+    while index < candidates.Len() {
+        const path = candidates.At(index)
+        index += 1
+        if Exists(path) return text.Copy(path)
+    }
+    ""
+}
+
+// The Debian architecture of this machine, or an empty text when Debian
+// has none for it.
+fn DebianArchitecture() String {
+    debianFor(linux.Machine())
+}
+
+// The GNU triplet Debian puts libraries under on this machine.
+fn Triplet() String {
+    const machine = linux.Machine()
+    if machine == "x86_64" return "x86_64-linux-gnu"
+    if machine == "aarch64" return "aarch64-linux-gnu"
+    ""
+}
+
+fn debianFor(machine String) String {
+    if machine == "x86_64" || machine == "amd64" return "amd64"
+    if machine == "aarch64" || machine == "arm64" return "arm64"
+    ""
+}
+
+// Makes sure apt-get and dpkg are there, downloading them from Debian
+// into the user's tools tree on the first run.
+fn EnsureApt() Result<void, String> {
+    if AptGetPath() != "" && DpkgPath() != "" {
+        linkMethods(ToolsDir())
+        return .Ok
+    }
+    complain(
+        "USH: first run - downloading apt/dpkg from deb.debian.org " +
+        "(this happens once)..."
+    )
+    const architecture = DebianArchitecture()
+    if architecture == "" {
+        return .Err("arch: unsupported architecture " + linux.Machine())
+    }
+    bootstrapInto(UserToolsDir(), architecture)
+}
+
+// Downloads apt and dpkg for another architecture into a directory, as
+// an image build bakes them.
+fn BakeToolsInto(directory String, machine String) Result<void, String> {
+    const architecture = debianFor(machine)
+    if architecture == "" {
+        return .Err("arch: unsupported architecture \"" + machine + "\"")
+    }
+    complain(
+        "USH: baking " + architecture + " apt/dpkg tools into " + directory
+    )
+    bootstrapInto(directory, architecture)
+}
+
+fn debianMirror() String {
+    "https://deb.debian.org/debian"
+}
+
+fn debianDist() String {
+    "bookworm"
+}
+
+// The packages the tools tree is made of, as name and pool path.
+fn RequiredPackages() texts.List {
+    texts.Fields(
+        "apt a/apt dpkg d/dpkg libapt-pkg6.0 a/apt libstdc++6 g/gcc-12 " +
+        "libgcc-s1 g/gcc-12 liblz4-1 l/lz4 libzstd1 z/zstd " +
+        "liblzma5 x/xz-utils libbz2-1.0 b/bzip2 libxxhash0 x/xxhash " +
+        "libsystemd0 s/systemd libmd0 libm/libmd " +
+        "libselinux1 libs/libselinux tar t/tar libacl1 a/acl " +
+        "gpgv g/gpgv debian-archive-keyring d/debian-archive-keyring " +
+        "bash b/bash libtinfo6 n/ncurses perl-base p/perl " +
+        "debconf d/debconf libcrypt1 libx/libxcrypt libc-bin g/glibc"
+    )
+}
+
+fn bootstrapInto(directory String, architecture String) Result<void, String> {
+    if !MakeTree(directory, 493) {
+        return .Err("tools: mkdir " + directory)
+    }
+    complain(
+        "USH: fetching package index from Debian " + debianDist() + "..."
+    )
+    const index = packageIndex(architecture) else why {
+        return .Err(
+            "tools: cannot reach Debian mirror (" + debianMirror() +
+            "), check your internet connection: " + why
+        )
+    }
+    const packages = RequiredPackages()
+    var failed = texts.NewList()
+    var at = 0
+    while at + 1 < packages.Len() {
+        const name = packages.At(at)
+        at += 2
+        if haveTool(directory, name) continue
+        const fetched = fetchPackage(index, name, directory)
+        if fetched != "" {
+            failed.Append(text.Copy(name))
+        }
+    }
+    linkMethods(directory)
+    const missing = missingTools(directory)
+    if missing == "" {
+        complain("USH: apt/dpkg ready")
+        return .Ok
+    }
+    if failed.Len() > 0 {
+        return .Err(
+            "tools: bootstrap failed (could not download: " +
+            texts.Join(failed, ", ") + "), check internet connection"
+        )
+    }
+    .Err(
+        "tools: bootstrap completed but binaries not found: " + missing +
+        " (looked in " + directory + ")"
+    )
+}
+
+fn missingTools(directory String) String {
+    var missing = texts.NewList()
+    if !haveTool(directory, "apt-get") {
+        missing.Append("apt-get")
+    }
+    if !haveTool(directory, "dpkg") {
+        missing.Append("dpkg")
+    }
+    texts.Join(missing, ", ")
+}
+
+fn haveTool(directory String, name String) bool {
+    Exists(directory + "/usr/bin/" + name) || Exists(directory + "/bin/" + name)
+}
+
+fn fetchPackage(index String, name String, directory String) String {
+    const path = PackageFilename(index, name)
+    if path == "" {
+        complain("USH: package " + name + " not found in index")
+        return "not found"
+    }
+    complain("USH: downloading " + name + "...")
+    const data = fetched(debianMirror() + "/" + path) else why {
+        complain("USH: download failed for " + name + ": " + why)
+        return why
+    }
+    const extracted = ExtractDeb(data, directory)
+    match extracted {
+        Ok: ""
+        Err(why): {
+            complain("USH: extraction failed for " + name + ": " + why)
+            why
+        }
+    }
+}
+
+fn packageIndex(architecture String) Result<String, String> {
+    const url = debianMirror() + "/dists/" + debianDist() + "/main/binary-" +
+        architecture + "/Packages.gz"
+    const packed = fetched(url) else why {
+        return .Err(why)
+    }
+    const unpacked = flate.Decompress(.Gzip, packed, 1073741824) else error {
+        return .Err("gunzip packages: " + flate.Describe(error))
+    }
+    const shown = unpacked.Text() else {
+        return .Err("read packages: not text")
+    }
+    .Ok(shown)
+}
+
+fn fetched(url String) Result<own bytes.Bytes, String> {
+    const address = text.Copy(url)
+    const fetching = spawn download.Fetch($address, 0, 0, 1073741824)
+    const outcome = $fetching.wait()
+    const part = outcome else error {
+        return .Err("http get " + url + ": " + download.Describe(error))
+    }
+    const body = part.Body.Copy() else {
+        return .Err("http get " + url + ": out of memory")
+    }
+    .Ok(body)
+}
+
+// Finds the pool path of a package in a Debian Packages index, or gives
+// an empty text.
+fn PackageFilename(index String, name String) String {
+    const size = text.ByteLen(index)
+    const heading = "Package: " + name + "\n"
+    var start u64 = 0
+    if !text.StartsWith(index, heading) {
+        match text.Find(index, "\n" + heading) {
+            Some(found): {
+                start = found + 1
+            }
+            None: {
+                return ""
+            }
+        }
+    }
+    var end = start + 65536
+    if end > size {
+        end = size
+    }
+    const window = text.Slice(index, start, end) else {
+        return ""
+    }
+    const stanza = match text.Find(window, "\n\n") {
+        Some(blank): texts.Slice(window, 0, blank + 1)
+        None: text.Copy(window)
+    }
+    const field = "\nFilename: "
+    const at = match text.Find(stanza, field) {
+        Some(found): found
+        None: {
+            return ""
+        }
+    }
+    const rest = texts.Slice(stanza, at + text.ByteLen(field), text.ByteLen(stanza))
+    match text.Find(rest, "\n") {
+        Some(line): texts.Slice(rest, 0, line)
+        None: rest
+    }
+}
+
+// Unpacks the data member of a .deb into a directory.
+fn ExtractDeb(data bytes.Bytes, directory String) Result<void, String> {
+    const size = data.Len() else {
+        return .Err("not a valid ar archive")
+    }
+    if size < 8 || textOf(data, 0, 8) != "!<arch>\n" {
+        return .Err("not a valid ar archive")
+    }
+    var at u64 = 8
+    while at + 60 <= size {
+        if textOf(data, at + 58, at + 60) != "`\n" {
+            return .Err("invalid ar magic")
+        }
+        const name = memberName(textOf(data, at, at + 16))
+        const length = decimalOf(texts.Trim(textOf(data, at + 48, at + 58)))
+        const start = at + 60
+        if start + length > size {
+            return .Err("read ar content " + name + ": unexpected end")
+        }
+        if text.StartsWith(name, "data.tar") {
+            const member = data.Slice(start, start + length) else {
+                return .Err("read ar content " + name)
+            }
+            const unpacked = extractTar(name, member, directory)
+            match unpacked {
+                Ok: {
+                    return .Ok
+                }
+                Err(why): {
+                    return .Err("extract tar " + name + ": " + why)
+                }
+            }
+        }
+        at = start + length + length % 2
+    }
+    .Err("data.tar not found in .deb")
+}
+
+fn textOf(data bytes.Bytes, start u64, end u64) String {
+    const part = data.Slice(start, end) else {
+        return ""
+    }
+    const shown = part.Text() else {
+        return ""
+    }
+    shown
+}
+
+fn memberName(field String) String {
+    var end = text.ByteLen(field)
+    while end > 0 {
+        const last = texts.ByteAt(field, end - 1)
+        if last != 32 && last != 47 return texts.Slice(field, 0, end)
+        end -= 1
+    }
+    ""
+}
+
+fn decimalOf(value String) u64 {
+    var number u64 = 0
+    var at u64 = 0
+    while at < text.ByteLen(value) {
+        const digit = texts.ByteAt(value, at)
+        at += 1
+        if digit < 48 || digit > 57 return number
+        number = number * 10 + digit - 48
+    }
+    number
+}
+
+fn extractTar(
+    name String,
+    data bytes.Bytes,
+    directory String
+) Result<void, String> {
+    if text.EndsWith(name, ".gz") {
+        const plain = flate.Decompress(.Gzip, data, 4294967296) else error {
+            return .Err(flate.Describe(error))
+        }
+        return ExtractTarInto(plain, directory)
+    }
+    match compress.FormatOf(name) {
+        Some(format): {
+            const plain = compress.Decompress(format, data, 4294967296) else error {
+                return .Err(compress.Describe(error))
+            }
+            ExtractTarInto(plain, directory)
+        }
+        None: ExtractTarInto(data, directory)
+    }
+}
+
+// Hands a tar archive held in memory to a tar.Reader.
+struct heldArchive implements tar.Source {
+    // Holds the archive.
+    Data own bytes.Bytes
+    // Counts the bytes handed out.
+    At u64
+    // Counts the bytes of the archive.
+    Size u64
+
+    // Hands out the next bytes.
+    fn Read(&self, count u64) Result<own bytes.Bytes, String> {
+        var end = self.At + count
+        if end > self.Size {
+            end = self.Size
+        }
+        const part = self.Data.Slice(self.At, end) else {
+            return .Err("slice")
+        }
+        self.At = end
+        .Ok(part)
+    }
+}
+
+// Unpacks a tar archive into a directory as the Go ush does: entries
+// that would land outside it are skipped, and a file that cannot be
+// written is left out.
+fn ExtractTarInto(data bytes.Bytes, directory String) Result<void, String> {
+    const size = data.Len() else {
+        return .Err("tar: empty")
+    }
+    const copied = data.Copy() else {
+        return .Err("tar: out of memory")
+    }
+    var source = heldArchive {
+        Data = copied
+        At = 0
+        Size = size
+    }
+    var reader = tar.NewReader()
+    const root = texts.CleanPath(directory)
+    var more = true
+    while more {
+        const next = reader.Next(&source) else error {
+            return .Err(tar.Describe(error))
+        }
+        match next {
+            Some(header): {
+                const failed = unpackEntry(&reader, &source, header, root)
+                if failed != "" return .Err(failed)
+            }
+            None: {
+                more = false
+            }
+        }
+    }
+    .Ok
+}
+
+fn unpackEntry(
+    &reader tar.Reader,
+    &source heldArchive,
+    header tar.Header,
+    root String
+) String {
+    const target = texts.CleanPath(root + "/" + header.Name)
+    if !text.StartsWith(target, root) return ""
+    const mode = modeOf64(header.Mode)
+    if header.Kind == tar.DirectoryKind() {
+        discard MakeTree(target, mode)
+        return ""
+    }
+    if header.Kind == tar.RegularKind() {
+        discard MakeTree(DirName(target), 493)
+        const content = contentOf(&reader, &source) else why {
+            return why
+        }
+        match linux.WriteWhole(target, content) {
+            Ok: {
+                discard linux.ChangeMode(target, mode)
+            }
+            Err(error): {}
+        }
+        return ""
+    }
+    if header.Kind == tar.SymbolicLinkKind() {
+        discard MakeTree(DirName(target), 493)
+        discard linux.RemovePath(target)
+        discard linux.SymbolicLink(header.Linkname, target)
+        return ""
+    }
+    if header.Kind == tar.LinkKind() {
+        discard MakeTree(DirName(target), 493)
+        discard linux.HardLink(root + "/" + header.Linkname, target)
+    }
+    ""
+}
+
+fn modeOf64(mode i64) u32 {
+    const bits = u32.From(mode % 4096) else {
+        return 420
+    }
+    bits
+}
+
+fn contentOf(
+    &reader tar.Reader,
+    &source heldArchive
+) Result<own bytes.Bytes, String> {
+    const sized = bytes.NewBuilder(4294967296) else {
+        return .Err("tar: out of memory")
+    }
+    var out = sized
+    var more = true
+    while more {
+        const part = reader.Read(&source, 1048576) else error {
+            return .Err(tar.Describe(error))
+        }
+        const length = part.Len() else {
+            return .Err("tar: unreadable entry")
+        }
+        if length == 0 {
+            more = false
+            continue
+        }
+        out.Write(part) else {
+            return .Err("tar: out of memory")
+        }
+    }
+    const made = out.Finish() else {
+        return .Err("tar: out of memory")
+    }
+    .Ok(made)
+}
+
+// Links the image's apt download methods into a tools tree that has
+// none of its own.
+fn linkMethods(directory String) void {
+    const folder = directory + "/usr/lib/apt/methods"
+    if Exists(folder + "/http") return
+    const host = "/usr/lib/apt/methods"
+    const names = Names(host)
+    if names.Len() == 0 return
+    discard MakeTree(folder, 493)
+    var at = 0
+    while at < names.Len() {
+        const name = names.At(at)
+        at += 1
+        const target = folder + "/" + name
+        if Exists(target) continue
+        discard linux.SymbolicLink(host + "/" + name, target)
+    }
+}
+
+fn complain(line String) void {
+    Complain(line + "\n")
+}

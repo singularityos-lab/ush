@@ -1,6 +1,7 @@
 package ush.core
 
 import linux
+import std.format
 import std.io
 import std.text
 import texts
@@ -30,6 +31,11 @@ fn RunInitStage(config Config, arguments String) i32 {
     }
     EnterStartDirectory(home, Variable("USH_START_CWD"))
     discard linux.SetEnvironment(StageVariable(), "shell")
+    discard linux.SetEnvironment("USH_GUEST_INIT", format.U32(linux.Process()))
+    const watch = match linux.WatchSignals("10 17") {
+        Ok(found): found
+        Err(error): -1
+    }
     var program = linux.NewProgram("/proc/self/exe", arguments)
     program.Environment = linux.Environment()
     program.Input = 0
@@ -39,7 +45,8 @@ fn RunInitStage(config Config, arguments String) i32 {
         Complain("ush: cannot start the guest shell: " + linux.Describe(error) + "\n")
         return 1
     }
-    Supervise(shell)
+    if watch < 0 return Supervise(shell)
+    SuperviseUntilAsked(shell, watch)
 }
 
 fn Supervise(shell i32) i32 {
@@ -48,6 +55,57 @@ fn Supervise(shell i32) i32 {
             return 1
         }
         if ended.Process == shell return StatusOf(ended)
+    }
+    1
+}
+
+fn reapShell(shell i32, asked bool) i32 {
+    while true {
+        const ended = linux.Reap() else {
+            return -1
+        }
+        if ended.Process <= 0 return -1
+        if ended.Process == shell {
+            if asked return 0
+            return StatusOf(ended)
+        }
+    }
+    - 1
+}
+
+fn askedToEnd(shell i32, watch i32, asked bool) bool {
+    var told = asked
+    while true {
+        const arrived = linux.NextSignal(watch) else {
+            return told
+        }
+        if arrived.Number == 0 return told
+        if arrived.Number == SessionEndSignal() && !told {
+            told = true
+            discard linux.Signal(shell, 1)
+        }
+    }
+    told
+}
+
+fn SuperviseUntilAsked(shell i32, watch i32) i32 {
+    const poller = linux.NewPoller() else error {
+        return Supervise(shell)
+    }
+    discard poller.Watch(watch, 1)
+    var asked = false
+    while true {
+        const status = reapShell(shell, asked)
+        if status >= 0 return status
+        const wait i64 = if asked { 3000 } else { -1 }
+        const ready = poller.Wait(wait) else error {
+            return Supervise(shell)
+        }
+        if ready.TimedOut {
+            discard linux.Signal(shell, 9)
+            continue
+        }
+        asked = askedToEnd(shell, watch, asked)
     }
     1
 }
@@ -87,7 +145,6 @@ fn RunShellStage(command String, profile Profile) i32 {
     discard linux.SetEnvironment("SHELL", "/usr/bin/fnsh")
     addGuestTools()
     if !profile.Developer {
-        ConfineGuest(Variable("HOME"), Variable("XDG_RUNTIME_DIR"), Variable("USH_STORAGE_DIR"))
         const socket = Variable("USH_NOTIF_SOCK")
         if socket != "" {
             const handed = HandToSupervisor(socket, false)
@@ -95,6 +152,11 @@ fn RunShellStage(command String, profile Profile) i32 {
                 Complain("ush: security: seccomp notify filter not installed: " + handed + "\n")
             }
         }
+    }
+    startJails()
+    discard linux.SetEnvironment("USH_NOTIF_SOCK", "")
+    if !profile.Developer {
+        ConfineGuest(Variable("HOME"), Variable("XDG_RUNTIME_DIR"), Variable("USH_STORAGE_DIR"))
     }
     if command != "" {
         const compact = linux.FindProgram("fnsh-sh-compact")
@@ -123,6 +185,19 @@ fn RunShellStage(command String, profile Profile) i32 {
     const failed = linux.Execute(fnsh, ArgumentVector(vector))
     Complain("ush: cannot run fnsh: " + linux.Describe(failed) + "\n")
     127
+}
+
+fn startJails() void {
+    const runtime = Variable("XDG_RUNTIME_DIR")
+    const session = Variable("USH_SESSION_ID")
+    if runtime == "" || session == "" return
+    const path = JailSocketPath(runtime, session)
+    const started = StartJailLauncher(path)
+    if started != "" {
+        Complain("ush: jail: " + started + "\n")
+        return
+    }
+    discard linux.SetEnvironment("USH_JAIL_SOCK", path)
 }
 
 fn GuestToolsFolder(executable String) String {

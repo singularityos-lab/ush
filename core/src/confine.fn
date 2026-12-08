@@ -1,6 +1,7 @@
 package ush.core
 
 import linux
+import std.text
 import texts
 
 fn GuestWritablePaths(home String, runtime String, storage String) texts.List {
@@ -50,6 +51,23 @@ fn LandlockMissingWarning() String {
 }
 
 fn applyLandlock(home String, runtime String, storage String) String {
+    LandlockWritable(GuestWritablePaths(home, runtime, storage))
+}
+
+fn JailWritablePaths(home String, grants texts.List) texts.List {
+    var paths = texts.Fields("/tmp /dev")
+    if home != "" {
+        paths.Append(home + "")
+    }
+    var index = 0
+    while index < grants.Len() {
+        paths.Append(text.Copy(grants.At(index)))
+        index += 1
+    }
+    paths
+}
+
+fn LandlockWritable(writable texts.List) String {
     const version = match linux.LandlockVersion() {
         Ok(found): found
         Err(error): {
@@ -61,7 +79,6 @@ fn applyLandlock(home String, runtime String, storage String) String {
         return "landlock_create_ruleset: " + linux.Describe(error)
     }
     discard rules.Allow("/", linux.LandlockReadOnly())
-    const writable = GuestWritablePaths(home, runtime, storage)
     var index = 0
     while index < writable.Len() {
         discard rules.Allow(writable.At(index), handled)

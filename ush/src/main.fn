@@ -17,6 +17,9 @@ fn main(args [String]) i32 {
     if tool == "perm" return RunPerm(toolArguments(arguments))
     if tool == "--open-uri" return RunOpenURI(toolArguments(arguments))
     if tool == "cpak" return RunCpak(toolArguments(arguments))
+    if tool == "run" return core.RunInJail(toolArguments(arguments))
+    if tool == "restart" return core.RunRestart()
+    if tool == "become-dsh" return core.RunBecomeDeveloper(toolArguments(arguments))
     const self = linux.ReadLink("/proc/self/exe") else {
         core.Complain("ush: cannot find its own executable\n")
         return 1
@@ -55,12 +58,22 @@ fn main(args [String]) i32 {
     runParent(config, profile, self, vector, arguments)
 }
 
+fn guestTool(invoked String) String {
+    if core.Variable("USH_GUEST_INIT") == "" return ""
+    if invoked == "restart" return "restart"
+    if invoked == "dsh" return "become-dsh"
+    ""
+}
+
 fn toolOf(arguments texts.List) String {
     const invoked = core.BaseName(linux.InvokedAs())
-    if invoked == "perm" || invoked == "cpak" return invoked
+    const inside = guestTool(invoked)
+    if inside != "" return inside
+    if invoked == "perm" || invoked == "cpak" || invoked == "run" return invoked
     if arguments.Len() >= 1 && arguments.At(0) == "perm" return "perm"
     if arguments.Len() >= 1 && arguments.At(0) == "--open-uri" return "--open-uri"
     if arguments.Len() >= 1 && arguments.At(0) == "cpak" return "cpak"
+    if arguments.Len() >= 1 && arguments.At(0) == "run" return "run"
     ""
 }
 
@@ -68,7 +81,8 @@ fn toolArguments(arguments texts.List) texts.List {
     var rest = texts.NewList()
     var index = 0
     const invoked = core.BaseName(linux.InvokedAs())
-    if invoked != "perm" && invoked != "cpak" {
+    const named = invoked == "perm" || invoked == "cpak" || invoked == "run"
+    if !named && guestTool(invoked) == "" {
         index = 1
     }
     while index < arguments.Len() {
@@ -188,6 +202,12 @@ fn runParent(
             Err(reason): core.Complain("ush: security: supervisor unavailable: " + reason + "\n")
         }
     }
+    const restartFile = core.RestartFilePath(runtime, session.Id)
+    const developerFile = core.DeveloperFilePath(runtime, session.Id)
+    discard linux.RemovePath(restartFile)
+    discard linux.RemovePath(developerFile)
+    discard linux.SetEnvironment("USH_RESTART_FILE", restartFile)
+    discard linux.SetEnvironment("USH_DSH_FILE", developerFile)
     linux.IgnoreSignal(2)
     linux.IgnoreSignal(3)
     const started = core.StartEntry(entry, self, vector)
@@ -226,7 +246,51 @@ fn runParent(
         return 1
     }
     core.SetSessionState(&session, "stopped")
+    match core.SessionWanted(developerFile) {
+        Some(content): {
+            const wanted = match core.ParseDeveloperArguments(content) {
+                Some(found): found
+                None: copied(arguments)
+            }
+            return reexecuted(self, "dev", wanted)
+        }
+        None: {}
+    }
+    match core.SessionWanted(restartFile) {
+        Some(content): {
+            return reexecuted(self, core.Variable("USH_PROFILE"), copied(arguments))
+        }
+        None: {}
+    }
     core.StatusOf(ended)
+}
+
+fn copied(list texts.List) texts.List {
+    var copy = texts.NewList()
+    var index = 0
+    while index < list.Len() {
+        copy.Append(text.Copy(list.At(index)))
+        index += 1
+    }
+    copy
+}
+
+fn reexecuted(self String, profile String, arguments texts.List) i32 {
+    const entries = texts.Split(linux.Environment(), 0)
+    var environment = ""
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        if entry == "" || text.StartsWith(entry, "USH_") continue
+        environment = environment + entry + "\0"
+    }
+    if profile != "" {
+        environment = environment + "USH_PROFILE=" + profile + "\0"
+    }
+    const failed = linux.ExecuteWith(self, core.ArgumentVector(withName(arguments)), environment)
+    core.Complain("ush: cannot start again: " + linux.Describe(failed) + "\n")
+    1
 }
 
 fn developerAdmin(arguments texts.List) String {

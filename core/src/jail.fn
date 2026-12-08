@@ -1,0 +1,576 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.collections
+import std.format
+import std.fs
+import std.json
+import std.text
+import texts
+
+struct JailProfile {
+    Name String
+    ReadWrite texts.List
+    ReadOnly texts.List
+    SharedNetwork bool
+}
+
+struct JailRequest {
+    Directory String
+    Name String
+    Program String
+    Arguments texts.List
+    Environment String
+}
+
+fn JailSystemPaths() texts.List {
+    texts.Fields("/usr /bin /sbin /lib /lib64 /etc")
+}
+
+fn JailRootPath() String {
+    "/run/ush-jail-root"
+}
+
+fn JailSocketPath(runtime String, session String) String {
+    runtime + "/ush/ush-jail-" + session + ".sock"
+}
+
+fn JailProfilePath(home String, name String) String {
+    home + "/.config/ush/apps/" + name + ".json"
+}
+
+fn JailHomePath(home String, name String) String {
+    home + "/.ush-apps/" + name
+}
+
+fn DefaultJailProfile(name String) JailProfile {
+    JailProfile {
+        Name = text.Copy(name)
+        ReadWrite = texts.NewList()
+        ReadOnly = texts.NewList()
+        SharedNetwork = false
+    }
+}
+
+fn jailPaths(&root json.Object, key String, &target texts.List) void {
+    match root.Take(key) {
+        Some(value): match value {
+            Array(items): {
+                var list = items
+                var more = true
+                while more {
+                    match list.PopFront() {
+                        Some(item): match item {
+                            Text(entry): {
+                                if text.StartsWith(entry, "/") {
+                                    target.Append(texts.CleanPath(entry))
+                                }
+                            }
+                            _: {}
+                        }
+                        None: {
+                            more = false
+                        }
+                    }
+                }
+            }
+            _: {}
+        }
+        None: {}
+    }
+}
+
+fn ParseJailProfile(source String, name String) JailProfile {
+    var profile = DefaultJailProfile(name)
+    const parsed = json.Parse(source) else {
+        return profile
+    }
+    var root = match parsed {
+        Object(found): found
+        _: {
+            return profile
+        }
+    }
+    jailPaths(&root, "rw", &profile.ReadWrite)
+    jailPaths(&root, "ro", &profile.ReadOnly)
+    var network = ""
+    JSONText(&root, "net", &network)
+    profile.SharedNetwork = network == "shared"
+    profile
+}
+
+fn LoadJailProfile(home String, name String) JailProfile {
+    const source = fs.ReadTextSync(JailProfilePath(home, name), 1048576) else {
+        return DefaultJailProfile(name)
+    }
+    ParseJailProfile(source, name)
+}
+
+fn JailRequestText(request JailRequest) String {
+    var wire = "1\0" + request.Directory + "\0" + request.Name + "\0" + request.Program + "\0" +
+        format.I32(request.Arguments.Len()) + "\0"
+    var index = 0
+    while index < request.Arguments.Len() {
+        wire = wire + request.Arguments.At(index) + "\0"
+        index += 1
+    }
+    wire + request.Environment
+}
+
+fn ParseJailRequest(source String) Option<JailRequest> {
+    const fields = texts.Split(source, 0)
+    if fields.Len() < 5 || fields.At(0) != "1" return .None
+    const count = parseNumber(fields.At(4))
+    if count < 1 || fields.Len() < 5 + count return .None
+    var arguments = texts.NewList()
+    var index = 5
+    while index < 5 + count {
+        arguments.Append(text.Copy(fields.At(index)))
+        index += 1
+    }
+    var environment = ""
+    while index < fields.Len() {
+        const entry = fields.At(index)
+        index += 1
+        if entry == "" || !text.Contains(entry, "=") continue
+        if JailHiddenVariable(entry) continue
+        environment = environment + entry + "\0"
+    }
+    .Some(JailRequest {
+        Directory = text.Copy(fields.At(1))
+        Name = text.Copy(fields.At(2))
+        Program = text.Copy(fields.At(3))
+        Arguments = arguments
+        Environment = environment
+    })
+}
+
+fn JailHiddenVariable(entry String) bool {
+    text.StartsWith(entry, "LD_PRELOAD=") || text.StartsWith(entry, "USH_JAIL_SOCK=") ||
+        text.StartsWith(entry, "USH_NOTIF_SOCK=")
+}
+
+fn jailBindInto(root String, source String, readOnly bool) void {
+    if !Exists(source) return
+    const target = root + source
+    if IsDirectory(source) {
+        discard MakeTree(target, 493)
+    } else {
+        discard MakeTree(DirName(target), 493)
+        discard Touch(target)
+    }
+    match Bind(source, target, readOnly) {
+        Ok: {}
+        Err(error): Complain(
+            "ush: jail: cannot grant " + source + ": " + linux.Describe(error) + "\n"
+        )
+    }
+}
+
+fn SetupJailRoot(profile JailProfile, home String, appHome String) String {
+    const quiet = mountFailure(linux.Mount("", "/", "", privateTree(), ""))
+    if quiet != "" return "make-rprivate: " + quiet
+    const root = JailRootPath()
+    if !MakeTree(root, 493) return "cannot create " + root
+    const assembled = mountFailure(linux.Mount("tmpfs", root, "tmpfs", 0, "mode=0755"))
+    if assembled != "" return "tmpfs root: " + assembled
+    const folders = texts.Fields("proc dev tmp run var home")
+    var index = 0
+    while index < folders.Len() {
+        discard MakeTree(root + "/" + folders.At(index), 493)
+        index += 1
+    }
+    const system = JailSystemPaths()
+    index = 0
+    while index < system.Len() {
+        const path = system.At(index)
+        index += 1
+        if !Exists(path) continue
+        if IsLink(path) {
+            const target = linux.ReadLink(path) else {
+                continue
+            }
+            discard linux.SymbolicLink(target, root + path)
+            continue
+        }
+        discard MakeTree(root + path, 493)
+        discard Bind(path, root + path, true)
+    }
+    discard Bind("/proc", root + "/proc", false)
+    discard Bind("/dev", root + "/dev", false)
+    discard mountTmpfs(root + "/tmp", "mode=1777")
+    const jailHome = root + home
+    discard MakeTree(jailHome, 448)
+    if appHome != "" && MakeTree(appHome, 448) {
+        match Bind(appHome, jailHome, false) {
+            Ok: {}
+            Err(error): Complain(
+                "ush: jail: cannot bind the app home: " + linux.Describe(error) + "\n"
+            )
+        }
+    } else {
+        discard mountTmpfs(jailHome, "mode=0700")
+    }
+    index = 0
+    while index < profile.ReadOnly.Len() {
+        jailBindInto(root, profile.ReadOnly.At(index), true)
+        index += 1
+    }
+    index = 0
+    while index < profile.ReadWrite.Len() {
+        jailBindInto(root, profile.ReadWrite.At(index), false)
+        index += 1
+    }
+    const old = root + "/.oldroot"
+    discard MakeTree(old, 448)
+    const pivoted = mountFailure(linux.PivotRoot(root, old))
+    if pivoted != "" return "pivot_root: " + pivoted
+    discard linux.ChangeDirectory("/")
+    match linux.Unmount("/.oldroot", linux.Detach()) {
+        Ok: {}
+        Err(error): {
+            return "cannot detach the old root: " + linux.Describe(error)
+        }
+    }
+    discard linux.RemoveEmptyDirectory("/.oldroot")
+    ""
+}
+
+fn enterJail(request JailRequest, profile JailProfile, carried texts.List) i32 {
+    discard linux.JoinProcessGroup(0, 0)
+    var target = 0
+    while target < 3 && target < carried.Len() {
+        discard linux.DuplicateOnto(parseNumber(carried.At(target)), target)
+        target += 1
+    }
+    var index = 0
+    while index < carried.Len() {
+        const descriptor = parseNumber(carried.At(index))
+        index += 1
+        if descriptor > 2 {
+            linux.CloseDescriptor(descriptor)
+        }
+    }
+    match linux.Unshare(linux.NewMountNamespace()) {
+        Ok: {}
+        Err(error): {
+            const reason = linux.Describe(error)
+            Complain("ush: jail: cannot unshare the mount namespace: " + reason + "\n")
+            return 126
+        }
+    }
+    const home = Variable("HOME")
+    const built = SetupJailRoot(profile, home, JailHomePath(home, profile.Name))
+    if built != "" {
+        Complain("ush: jail: " + built + "\n")
+        return 126
+    }
+    const landlock = LandlockWritable(JailWritablePaths(home, profile.ReadWrite))
+    if landlock != "" {
+        Complain("ush: security: Landlock not applied in the jail: " + landlock + "\n")
+    }
+    const confined = ConfineJail(profile.SharedNetwork)
+    if confined != "" {
+        Complain("ush: security: " + confined + "\n")
+    }
+    match linux.ChangeDirectory(request.Directory) {
+        Ok: {}
+        Err(error): {
+            discard linux.ChangeDirectory(home)
+        }
+    }
+    const failed = linux.ExecuteWith(
+        request.Program,
+        ArgumentVector(request.Arguments),
+        request.Environment
+    )
+    Complain("ush: jail: cannot run " + request.Program + ": " + linux.Describe(failed) + "\n")
+    127
+}
+
+fn jailOutcome(ended linux.Ended) String {
+    if ended.Signal != 0 return "signal " + format.I32(ended.Signal) + "\n"
+    "exit " + format.I32(ended.Code) + "\n"
+}
+
+fn relaySignals(connection i32, group i32, &pending String) bool {
+    const data = linux.ReadSome(connection, 256) else {
+        return false
+    }
+    const size = data.Len() else {
+        return false
+    }
+    if size == 0 return false
+    const chunk = data.Text() else {
+        return false
+    }
+    pending = text.Copy(pending) + chunk
+    while text.Contains(pending, "\n") {
+        const halves = texts.Cut(pending, "\n")
+        const fields = texts.Fields(halves.Before)
+        pending = text.Copy(halves.After)
+        if fields.Len() == 2 && fields.At(0) == "signal" {
+            const number = parseNumber(fields.At(1))
+            if number > 0 && number < 65 {
+                discard linux.Signal(0 - group, number)
+            }
+        }
+    }
+    true
+}
+
+fn serveJail(connection i32) i32 {
+    var carried = match linux.ReadWithDescriptors(connection, 1048576) {
+        Ok(found): found
+        Err(error): {
+            return 1
+        }
+    }
+    var descriptors = texts.NewList()
+    var more = true
+    while more {
+        match carried.Descriptors.Dequeue() {
+            Some(found): descriptors.Append(format.I32(found))
+            None: {
+                more = false
+            }
+        }
+    }
+    const payload = carried.Data.Text() else {
+        discard linux.WriteAll(connection, bytes.FromText("error bad request\n"))
+        return 1
+    }
+    const request = match ParseJailRequest(payload) {
+        Some(found): found
+        None: {
+            discard linux.WriteAll(connection, bytes.FromText("error bad request\n"))
+            return 1
+        }
+    }
+    if descriptors.Len() != 3 {
+        discard linux.WriteAll(connection, bytes.FromText("error no terminal\n"))
+        return 1
+    }
+    const profile = LoadJailProfile(Variable("HOME"), request.Name)
+    const jailed = linux.Fork() else error {
+        discard linux.WriteAll(connection, bytes.FromText("error cannot fork\n"))
+        return 1
+    }
+    if jailed == 0 {
+        linux.CloseDescriptor(connection)
+        linux.ExitNow(enterJail(request, profile, descriptors))
+    }
+    var index = 0
+    while index < descriptors.Len() {
+        linux.CloseDescriptor(parseNumber(descriptors.At(index)))
+        index += 1
+    }
+    discard linux.WriteAll(connection, bytes.FromText("started " + format.I32(jailed) + "\n"))
+    const ending = linux.OpenProcess(jailed) else error {
+        const ended = linux.WaitFor(jailed) else {
+            return 1
+        }
+        discard linux.WriteAll(connection, bytes.FromText(jailOutcome(ended)))
+        return 0
+    }
+    const poller = linux.NewPoller() else error {
+        return 1
+    }
+    discard poller.Watch(connection, 1)
+    discard poller.Watch(ending, 2)
+    var pending = ""
+    var listening = true
+    while true {
+        const ready = poller.Wait(-1) else error {
+            break
+        }
+        if ready.Token == 2 break
+        if ready.Token == 1 && listening {
+            if !relaySignals(connection, jailed, &pending) {
+                listening = false
+                discard poller.Forget(connection)
+                discard linux.Signal(0 - jailed, 1)
+                discard linux.Signal(0 - jailed, 18)
+            }
+        }
+    }
+    linux.CloseDescriptor(ending)
+    const ended = linux.WaitFor(jailed) else {
+        return 1
+    }
+    if listening {
+        discard linux.WriteAll(connection, bytes.FromText(jailOutcome(ended)))
+    }
+    linux.CloseDescriptor(connection)
+    0
+}
+
+fn serveJails(listening i32) i32 {
+    var workers = texts.NewList()
+    while true {
+        reapWorkers(&workers)
+        const accepted = linux.Accept(listening) else error {
+            if linux.NothingYet(error) continue
+            return 1
+        }
+        const worker = linux.Fork() else error {
+            linux.CloseDescriptor(accepted.Descriptor)
+            continue
+        }
+        if worker == 0 {
+            linux.CloseDescriptor(listening)
+            linux.ExitNow(serveJail(accepted.Descriptor))
+        }
+        linux.CloseDescriptor(accepted.Descriptor)
+        workers.Append(format.I32(worker))
+    }
+    0
+}
+
+fn StartJailLauncher(path String) String {
+    const halves = texts.Cut(path, "/ush-jail-")
+    if !MakeTree(text.Copy(halves.Before), 448) return "cannot create " + halves.Before
+    discard linux.RemovePath(path)
+    const listening = linux.ListenLocal(path) else error {
+        return "listen " + path + ": " + linux.Describe(error)
+    }
+    const launcher = linux.Fork() else error {
+        linux.CloseDescriptor(listening)
+        return "cannot fork the jail launcher: " + linux.Describe(error)
+    }
+    if launcher == 0 {
+        discard linux.EndWithParent(9)
+        discard linux.JoinProcessGroup(0, 0)
+        linux.ExitNow(serveJails(listening))
+    }
+    linux.CloseDescriptor(listening)
+    ""
+}
+
+fn readJailLine(connection i32, &pending String) String {
+    while !text.Contains(pending, "\n") {
+        const data = linux.ReadSome(connection, 256) else error {
+            if linux.NothingYet(error) continue
+            return ""
+        }
+        const size = data.Len() else {
+            return ""
+        }
+        if size == 0 return ""
+        const chunk = data.Text() else {
+            return ""
+        }
+        pending = text.Copy(pending) + chunk
+    }
+    const halves = texts.Cut(pending, "\n")
+    const line = text.Copy(halves.Before)
+    pending = text.Copy(halves.After)
+    line
+}
+
+fn jailExitCode(line String) i32 {
+    const fields = texts.Fields(line)
+    if fields.Len() != 2 return 1
+    if fields.At(0) == "exit" return parseNumber(fields.At(1))
+    if fields.At(0) == "signal" return 128 + parseNumber(fields.At(1))
+    1
+}
+
+fn RunInJail(arguments texts.List) i32 {
+    if arguments.Len() == 0 {
+        Complain("usage: run <app> [args...]   (per-app sandbox; profile in " +
+            "~/.config/ush/apps/<app>.json)\n")
+        return 2
+    }
+    const program = linux.FindProgram(arguments.At(0))
+    if program == "" || IsDirectory(program) || !Exists(program) {
+        Complain("run: " + arguments.At(0) + ": executable not found\n")
+        return 127
+    }
+    const socket = Variable("USH_JAIL_SOCK")
+    if socket == "" {
+        Complain("run: the per-app sandbox is not available in this session\n")
+        return 1
+    }
+    var vector = texts.NewList()
+    vector.Append(text.Copy(program))
+    var index = 1
+    while index < arguments.Len() {
+        vector.Append(text.Copy(arguments.At(index)))
+        index += 1
+    }
+    const directory = match linux.ResolvePath(".") {
+        Ok(found): found
+        Err(error): Variable("HOME")
+    }
+    const request = JailRequest {
+        Directory = directory
+        Name = BaseName(arguments.At(0))
+        Program = program
+        Arguments = vector
+        Environment = linux.Environment()
+    }
+    const watch = linux.WatchSignals("1 2 3 15 20") else error {
+        Complain("run: cannot watch signals: " + linux.Describe(error) + "\n")
+        return 1
+    }
+    const connection = linux.ConnectLocal(socket, 5000) else error {
+        Complain("run: cannot reach the per-app sandbox: " + linux.Describe(error) + "\n")
+        return 1
+    }
+    var passed = collections.NewQueue<i32>()
+    passed.Enqueue(0)
+    passed.Enqueue(1)
+    passed.Enqueue(2)
+    const message = bytes.FromText(JailRequestText(request))
+    match linux.WriteWithDescriptors(connection, message, $passed) {
+        Ok(count): {}
+        Err(error): {
+            Complain("run: cannot hand the request over: " + linux.Describe(error) + "\n")
+            return 1
+        }
+    }
+    var pending = ""
+    const first = readJailLine(connection, &pending)
+    if text.StartsWith(first, "error ") {
+        Complain("run: " + texts.Slice(first, 6, text.ByteLen(first)) + "\n")
+        return 1
+    }
+    if !text.StartsWith(first, "started ") {
+        Complain("run: the per-app sandbox did not start the app\n")
+        return 1
+    }
+    const poller = linux.NewPoller() else error {
+        return 1
+    }
+    discard poller.Watch(connection, 1)
+    discard poller.Watch(watch, 2)
+    while true {
+        if text.Contains(pending, "\n") return jailExitCode(readJailLine(connection, &pending))
+        const ready = poller.Wait(-1) else error {
+            return 1
+        }
+        if ready.Token == 1 return jailExitCode(readJailLine(connection, &pending))
+        const arrived = linux.NextSignal(watch) else {
+            continue
+        }
+        if arrived.Number == 0 continue
+        if arrived.Number == 20 {
+            discard linux.WriteAll(connection, bytes.FromText("signal 19\n"))
+            discard linux.Signal(processNumber(), 19)
+            discard linux.WriteAll(connection, bytes.FromText("signal 18\n"))
+            continue
+        }
+        const line = "signal " + format.I32(arrived.Number) + "\n"
+        discard linux.WriteAll(connection, bytes.FromText(line))
+    }
+    1
+}
+
+fn processNumber() i32 {
+    const number = i32.From(linux.Process()) else {
+        return 0
+    }
+    number
+}

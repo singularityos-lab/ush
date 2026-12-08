@@ -103,9 +103,11 @@ fn Bind(source String, target String, readOnly bool) Result<void, linux.Error> {
             return .Err(error)
         }
     }
-    if readOnly {
-        const again = linux.BindMount() | linux.Remount() | linux.ReadOnly() | linux.Recursive()
-        discard linux.Mount(source, target, "", again, "")
+    if !readOnly return .Ok
+    const kept = match linux.MountFlags(target) {
+        Ok(found): found
+        Err(error): 0
     }
-    .Ok
+    const again = linux.BindMount() | linux.Remount() | linux.ReadOnly() | kept
+    linux.Mount(source, target, "", again, "")
 }

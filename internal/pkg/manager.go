@@ -280,6 +280,9 @@ func (m *Manager) update(ctx context.Context, stdout, stderr io.Writer, skipPerm
 // aptListsEmpty returns true if apt lists are absent or empty.
 func aptListsEmpty() bool {
 	listDir := "/var/lib/apt/lists"
+	if aptBootstrapped(findAptBin("apt-get")) {
+		listDir = filepath.Join(aptStateDir(), "lists")
+	}
 	entries, err := os.ReadDir(listDir)
 	if err != nil {
 		return true
@@ -301,7 +304,9 @@ func (m *Manager) Remove(ctx context.Context, stdout, stderr io.Writer, pkgs []s
 
 	fmt.Fprintf(stdout, "pkg: removing: %s\n", strings.Join(pkgs, " "))
 
-	aptArgs := append([]string{"-y", "remove"}, pkgs...)
+	aptArgs := append([]string{"-o", "APT::Sandbox::User=root"}, m.prefixAptArgs()...)
+	aptArgs = append(aptArgs, "-y", "remove")
+	aptArgs = append(aptArgs, pkgs...)
 	if err := m.runApt(ctx, stdout, stderr, aptArgs...); err != nil {
 		return fmt.Errorf("pkg remove: %w", err)
 	}
@@ -466,8 +471,9 @@ func (m *Manager) FixBroken(ctx context.Context, stdout, stderr io.Writer) error
 		"-o", "APT::Update::Post-Invoke=",
 		"-o", "APT::Status-Fd=0",
 		"-o", "APT::Color=1",
-		"-y", "-f", "install",
 	}
+	aptArgs = append(aptArgs, m.prefixAptArgs()...)
+	aptArgs = append(aptArgs, "-y", "-f", "install")
 
 	if err := m.runApt(ctx, stdout, stderr, aptArgs...); err != nil {
 		return fmt.Errorf("pkg fix: %w", err)
@@ -487,17 +493,24 @@ func (m *Manager) Burn(ctx context.Context, stdout, stderr io.Writer, pkgs []str
 	for _, p := range pkgs {
 		fmt.Fprintf(stdout, "pkg: burn %s...\n", p)
 
-		files, err := dpkgListFiles(p)
+		files, err := m.dpkgListFiles(p)
 		if err != nil {
 			fmt.Fprintf(stderr, "pkg burn: unable to get files for %s: %v\n", p, err)
 			continue
 		}
 
-		// Remove files from the upper layer (if they exist).
+		// Remove the package's files from where dpkg installed them: the
+		// pkgroot when there is one, otherwise the persistent upper layer.
+		root := m.layerMgr.PersistentUpper()
+		if m.pkgPrefix != "" {
+			root = m.pkgPrefix
+		}
 		burned := 0
 		for _, f := range files {
-			// Look in the persistent upper layer.
-			upperPath := filepath.Join(m.layerMgr.PersistentUpper(), f)
+			upperPath := filepath.Join(root, f)
+			if fi, err := os.Lstat(upperPath); err == nil && fi.IsDir() {
+				continue
+			}
 			if err := os.Remove(upperPath); err == nil {
 				burned++
 			}
@@ -534,7 +547,7 @@ func (m *Manager) Inspect(ctx context.Context, stdout, stderr io.Writer, pkg str
 	fmt.Fprintf(stdout, "=== pkg inspect: %s ===\n\n", pkg)
 
 	// dpkg info.
-	dpkgInfo, err := runCmdOutput("dpkg", "-s", pkg)
+	dpkgInfo, err := m.dpkgQuery("-s", pkg)
 	if err != nil {
 		fmt.Fprintf(stdout, "dpkg status: not installed\n")
 	} else {
@@ -542,7 +555,7 @@ func (m *Manager) Inspect(ctx context.Context, stdout, stderr io.Writer, pkg str
 	}
 
 	// Installed files.
-	files, err := dpkgListFiles(pkg)
+	files, err := m.dpkgListFiles(pkg)
 	if err == nil && len(files) > 0 {
 		fmt.Fprintf(stdout, "\nInstalled files (%d):\n", len(files))
 		for _, f := range files {
@@ -556,7 +569,7 @@ func (m *Manager) Inspect(ctx context.Context, stdout, stderr io.Writer, pkg str
 	scripts := []string{"preinst", "postinst", "prerm", "postrm", "config"}
 	hasScripts := false
 	for _, s := range scripts {
-		path := filepath.Join("/var/lib/dpkg/info", pkg+"."+s)
+		path := filepath.Join(m.adminDir(), "info", pkg+"."+s)
 		if _, err := os.Stat(path); err == nil {
 			if !hasScripts {
 				fmt.Fprintf(stdout, "\nMaintainer scripts:\n")
@@ -568,7 +581,7 @@ func (m *Manager) Inspect(ctx context.Context, stdout, stderr io.Writer, pkg str
 	}
 
 	// Systemd units created by the package.
-	units := findUnits(pkg)
+	units := findUnits(files)
 	if len(units) > 0 {
 		fmt.Fprintf(stdout, "\nUnit systemd:\n")
 		for _, u := range units {
@@ -803,7 +816,7 @@ func (m *Manager) runApt(ctx context.Context, stdout, stderr io.Writer, args ...
 	// Search for apt-get in cascade: /run/ush/exec (real binary saved by fs setup,
 	// not obscured by the overlay wrapper on /usr/bin) -> /usr/local/bin -> /usr/bin.
 	toolsDir := os.Getenv("USH_TOOLS_DIR")
-	isBootstrapped := toolsDir != "" && (strings.HasPrefix(aptBin, toolsDir) || aptBin == "/run/ush/exec/apt-get")
+	isBootstrapped := aptBootstrapped(aptBin)
 	if isBootstrapped {
 		// apt-get runs inside the guest namespace, where the staged libs are
 		// bind-mounted at /run/ush/exec/lib (blockPackageManagers). The host
@@ -1131,6 +1144,10 @@ func ensurePkgAdminDir(pkgPrefix string) (string, error) {
 		}
 	}
 	// Create empty Unincorp.
+	seedList := filepath.Join(adminDir, "info", "sinty-usr-is-merged.list")
+	if _, err := os.Stat(seedList); os.IsNotExist(err) {
+		os.WriteFile(seedList, nil, 0644) //nolint:errcheck
+	}
 	uninc := filepath.Join(adminDir, "triggers", "Unincorp")
 	if _, err := os.Stat(uninc); os.IsNotExist(err) {
 		os.WriteFile(uninc, nil, 0644) //nolint:errcheck
@@ -1256,8 +1273,8 @@ func (sl *scriptLogger) Write(p []byte) (int, error) {
 }
 
 // dpkgListFiles returns the files installed by a dpkg package.
-func dpkgListFiles(pkg string) ([]string, error) {
-	out, err := runCmdOutput("dpkg", "-L", pkg)
+func (m *Manager) dpkgListFiles(pkg string) ([]string, error) {
+	out, err := m.dpkgQuery("-L", pkg)
 	if err != nil {
 		return nil, err
 	}
@@ -1315,11 +1332,7 @@ func classifyScriptContent(content string) ScriptRisk {
 }
 
 // findUnits finds systemd units created by a package.
-func findUnits(pkg string) []string {
-	files, err := dpkgListFiles(pkg)
-	if err != nil {
-		return nil
-	}
+func findUnits(files []string) []string {
 	var units []string
 	for _, f := range files {
 		if strings.HasSuffix(f, ".service") ||
@@ -1329,12 +1342,6 @@ func findUnits(pkg string) []string {
 		}
 	}
 	return units
-}
-
-func runCmdOutput(name string, args ...string) (string, error) {
-	cmd := exec.Command(name, args...)
-	out, err := cmd.Output()
-	return string(out), err
 }
 
 func runCmdIn(dir string, name string, args ...string) error {
@@ -1370,22 +1377,22 @@ func (m *Manager) InspectJSON(pkg string) (*PackageInfo, error) {
 		Risk:      RiskSafe,
 	}
 
-	dpkgInfo, _ := runCmdOutput("dpkg", "-s", pkg)
+	dpkgInfo, _ := m.dpkgQuery("-s", pkg)
 	for _, line := range strings.Split(dpkgInfo, "\n") {
 		if strings.HasPrefix(line, "Version: ") {
 			info.Version = strings.TrimPrefix(line, "Version: ")
 		}
 	}
 
-	info.Files, _ = dpkgListFiles(pkg)
-	info.Units = findUnits(pkg)
+	info.Files, _ = m.dpkgListFiles(pkg)
+	info.Units = findUnits(info.Files)
 
 	scripts := []string{"preinst", "postinst", "prerm", "postrm"}
 	for _, s := range scripts {
-		path := filepath.Join("/var/lib/dpkg/info", pkg+"."+s)
+		path := filepath.Join(m.adminDir(), "info", pkg+"."+s)
 		if _, err := os.Stat(path); err == nil {
 			info.Scripts = append(info.Scripts, s)
-			if r := classifyScript(path); r > info.Risk {
+			if r := classifyScript(path); riskRank(r) > riskRank(info.Risk) {
 				info.Risk = r
 			}
 		}
@@ -1409,4 +1416,70 @@ func moveAsideUnwritable(dir string, names ...string) {
 			os.Rename(p, p+".unwritable")
 		}
 	}
+}
+
+func riskRank(r ScriptRisk) int {
+	switch r {
+	case RiskBlock:
+		return 2
+	case RiskWarn:
+		return 1
+	}
+	return 0
+}
+
+// aptBootstrapped reports whether apt runs from the tools ush downloads,
+// which keep their lists and state under aptStateDir.
+func aptBootstrapped(aptBin string) bool {
+	toolsDir := os.Getenv("USH_TOOLS_DIR")
+	return toolsDir != "" && (strings.HasPrefix(aptBin, toolsDir) || aptBin == "/run/ush/exec/apt-get")
+}
+
+// adminDir is the dpkg database packages are installed into: the pkgroot's
+// own, since the guest /var/lib/dpkg is an empty tmpfs copy.
+func (m *Manager) adminDir() string {
+	if m.pkgPrefix != "" {
+		return filepath.Join(m.pkgPrefix, "var", "lib", "dpkg")
+	}
+	return "/var/lib/dpkg"
+}
+
+// prefixAptArgs points an apt run at the pkgroot database and install root.
+func (m *Manager) prefixAptArgs() []string {
+	if m.pkgPrefix == "" {
+		return nil
+	}
+	adminDir, err := ensurePkgAdminDir(m.pkgPrefix)
+	if err != nil {
+		ushlog.Warn("pkg: unable to create pkgPrefix admindir", "err", err)
+		return nil
+	}
+	return []string{
+		"-o", "Dpkg::Options::=--instdir=" + m.pkgPrefix,
+		"-o", "Dpkg::Options::=--admindir=" + adminDir,
+		"-o", "Dir::State::status=" + adminDir + "/status",
+		"-o", "Dpkg::Options::=--force-script-chrootless",
+		"-o", "Dpkg::Options::=--no-triggers",
+		"-o", "Dpkg::Options::=--force-depends",
+	}
+}
+
+// dpkgQuery runs dpkg-query against the pkgroot database, with the libraries
+// the bootstrapped tools need. dpkg-query is called directly: dpkg -s/-L
+// would look it up in a PATH that does not hold the staged tools.
+func (m *Manager) dpkgQuery(args ...string) (string, error) {
+	cmd := exec.Command(findAptBin("dpkg-query"), append([]string{"--admindir=" + m.adminDir()}, args...)...)
+	env := cleanAptEnv()
+	if toolsDir := os.Getenv("USH_TOOLS_DIR"); toolsDir != "" {
+		guestLib := "/run/ush/exec/lib"
+		ldPath := guestLib + ":" + guestLib + "/" + arch.Triplet() + ":" +
+			filepath.Join(toolsDir, "usr", "lib", arch.Triplet()) + ":" + filepath.Join(toolsDir, "usr", "lib")
+		if existing := os.Getenv("LD_LIBRARY_PATH"); existing != "" {
+			ldPath += ":" + existing
+		}
+		env = append(env, "LD_LIBRARY_PATH="+ldPath, "DPKG_DATADIR=/run/ush/exec/share/dpkg")
+	}
+	cmd.Env = env
+	out, err := cmd.Output()
+	return string(out), err
 }

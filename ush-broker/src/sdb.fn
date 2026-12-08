@@ -23,9 +23,9 @@ fn sdbMessage(name String) String {
     if name == "remote" {
         return "The debug bridge cannot be switched on or off from a remote host."
     }
-    if name == "start" return "The debug bridge did not start. It is not accepting connections."
+    if name == "start" return "The debug bridge failed to start."
     if name == "stop" {
-        return "The debug bridge could not be stopped and may still be accepting connections."
+        return "Couldn't stop the debug bridge. It may still accept connections."
     }
     if name == "on" return "The debug bridge is on."
     if name == "off" return "The debug bridge is off."

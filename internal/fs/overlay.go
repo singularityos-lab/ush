@@ -464,6 +464,7 @@ func (g *GuestFS) setupUsr() error {
 	// modules are exactly that. So debconf is treated as INFRASTRUCTURE (baked into the
 	// tools tree) and pre-seeded here alongside perl-base, present and visible before
 	// any package's maintainer script runs.
+	mirrorUsrLinks("/usr", pkgUsr)
 	g.seedUsrSkeleton(pkgUsr)
 	g.seedPerlBase(pkgUsr)
 	g.seedDebconfBase(pkgUsr)
@@ -548,6 +549,9 @@ func (g *GuestFS) seedBash(pkgUsr string) {
 
 func (g *GuestFS) unshadowImageBinaries(pkgroot, pkgUsr string) {
 	for _, sub := range []string{"bin", "sbin"} {
+		if fi, err := os.Lstat(filepath.Join(pkgUsr, sub)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
 		entries, err := os.ReadDir(filepath.Join(pkgUsr, sub))
 		if err != nil {
 			continue
@@ -970,6 +974,46 @@ func fixResolvConf(path string) {
 // creates a genuinely new deep dir not listed here still lands invisible (the known
 // bound of this approach), but the files maintainer scripts read back in-session
 // almost always live under /usr/share/debconf, which is covered.
+// mirrorUsrLinks gives pkgUsr the top-level folder links of usr (sbin -> bin,
+// lib64 -> lib on a merged image). The per-subdir overlays only cover real
+// directories, so without the link everything dpkg installs under sbin stays
+// invisible. Files already in such a folder move to the link target.
+func mirrorUsrLinks(usr, pkgUsr string) {
+	entries, err := os.ReadDir(usr)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		target, err := os.Readlink(filepath.Join(usr, e.Name()))
+		if err != nil || strings.Contains(target, "/") || target == "." || target == ".." {
+			continue
+		}
+		path := filepath.Join(pkgUsr, e.Name())
+		fi, err := os.Lstat(path)
+		if err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if err == nil && fi.IsDir() {
+			dst := filepath.Join(pkgUsr, target)
+			if err := os.MkdirAll(dst, 0o755); err != nil {
+				continue
+			}
+			if err := copyDirContents(path, dst); err != nil {
+				continue
+			}
+			if err := os.RemoveAll(path); err != nil {
+				continue
+			}
+		}
+		if err := os.Symlink(target, path); err != nil {
+			ushlog.Warn("fs: cannot mirror a /usr folder link into pkgroot", "path", path, "err", err)
+		}
+	}
+}
+
 func (g *GuestFS) seedUsrSkeleton(pkgUsr string) {
 	dirs := []string{
 		"share/debconf",

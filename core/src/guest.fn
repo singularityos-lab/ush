@@ -88,6 +88,13 @@ fn RunShellStage(command String, profile Profile) i32 {
     addGuestTools()
     if !profile.Developer {
         ConfineGuest(Variable("HOME"), Variable("XDG_RUNTIME_DIR"), Variable("USH_STORAGE_DIR"))
+        const socket = Variable("USH_NOTIF_SOCK")
+        if socket != "" {
+            const handed = HandToSupervisor(socket, false)
+            if handed != "" {
+                Complain("ush: security: seccomp notify filter not installed: " + handed + "\n")
+            }
+        }
     }
     if command != "" {
         const compact = linux.FindProgram("fnsh-sh-compact")

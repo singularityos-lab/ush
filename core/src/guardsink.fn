@@ -1,0 +1,101 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.format
+import std.text
+import std.time
+
+fn PadNumber(value i64, width u64) String {
+    var shown = format.I64(value)
+    while text.ByteLen(shown) < width {
+        shown = "0" + shown
+    }
+    shown
+}
+
+fn UTCNow() String {
+    const seconds = match i64.From(time.Now().Unix()) {
+        Ok(found): found
+        Err(problem): 0
+    }
+    const moment = linux.UTCTimeOf(seconds) else {
+        return "1970-01-01T00:00:00Z"
+    }
+    const day = PadNumber(moment.Year, 4) + "-" + PadNumber(moment.Month, 2) + "-" +
+        PadNumber(moment.Day, 2)
+    const clock = PadNumber(moment.Hour, 2) + ":" + PadNumber(moment.Minute, 2) + ":" +
+        PadNumber(moment.Second, 2)
+    day + "T" + clock + "Z"
+}
+
+fn GuardEventsSocket() String {
+    const configured = Variable("USH_GUARD_EVENTS_SOCK")
+    if configured != "" return configured
+    RuntimeDirectory() + "/singd-events.sock"
+}
+
+struct GuardEvent {
+    Kind String
+    Process u32
+    Program String
+    Path String
+    Destination String
+    Detail String
+}
+
+fn GuardEventLine(event GuardEvent, session String, stamp String) String {
+    var line = "{"
+    line = jsonField(line, "time", stamp)
+    line = jsonField(line, "kind", event.Kind)
+    line = jsonJoin(line, "pid") + format.U32(event.Process)
+    line = jsonField(line, "comm", event.Program)
+    line = jsonField(line, "path", event.Path)
+    line = jsonField(line, "dest", event.Destination)
+    line = jsonField(line, "detail", event.Detail)
+    line = jsonField(line, "session", session)
+    line + "}\n"
+}
+
+struct GuardSink {
+    Socket String
+    Session String
+    Descriptor i32
+    RetryAt u64
+}
+
+fn NewGuardSink(session String) GuardSink {
+    GuardSink {
+        Socket = GuardEventsSocket()
+        Session = text.Copy(session)
+        Descriptor = -1
+        RetryAt = 0
+    }
+}
+
+methods GuardSink {
+    fn Emit(&self, event GuardEvent) void {
+        if self.Descriptor < 0 {
+            const now = linux.MonotonicMicroseconds()
+            if now < self.RetryAt return
+            match linux.ConnectLocal(self.Socket, 200) {
+                Ok(found): {
+                    self.Descriptor = found
+                    discard linux.DoNotWait(found)
+                }
+                Err(error): {
+                    self.RetryAt = now + 30000000
+                    return
+                }
+            }
+        }
+        const line = GuardEventLine(event, self.Session, UTCNow())
+        match linux.WriteAll(self.Descriptor, bytes.FromText(line)) {
+            Ok: {}
+            Err(error): {
+                linux.CloseDescriptor(self.Descriptor)
+                self.Descriptor = -1
+            }
+        }
+    }
+}

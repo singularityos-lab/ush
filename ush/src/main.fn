@@ -176,20 +176,52 @@ fn runParent(
         HostUser = user
         HostGroup = group
     }
+    var listening i32 = -1
+    const notifySocket = core.NotifySocketPath(runtime, session.Id)
+    discard linux.SetEnvironment("USH_NOTIF_SOCK", "")
+    if !profile.Developer {
+        match core.ListenForGuest(notifySocket) {
+            Ok(found): {
+                listening = found
+                discard linux.SetEnvironment("USH_NOTIF_SOCK", notifySocket)
+            }
+            Err(reason): core.Complain("ush: security: supervisor unavailable: " + reason + "\n")
+        }
+    }
     linux.IgnoreSignal(2)
     linux.IgnoreSignal(3)
     const started = core.StartEntry(entry, self, vector)
+
     if started.Failure != "" {
         core.Complain("ush: " + started.Failure + "\n")
         if started.Process > 0 {
             discard linux.Signal(started.Process, 9)
             discard linux.WaitFor(started.Process)
         }
+        if listening >= 0 {
+            linux.CloseDescriptor(listening)
+            discard linux.RemovePath(notifySocket)
+        }
         core.SetSessionState(&session, "stopped")
         return 1
     }
     core.SetSessionState(&session, "running")
-    const ended = linux.WaitFor(started.Process) else {
+    const policy = core.LoadPolicy(core.PolicyPath(config.StorageDir))
+    const waited = if listening >= 0 {
+        core.SuperviseUntilExit(listening, notifySocket, core.SupervisorSettings {
+            Developer = false
+            Isolated = (entry.Flags & linux.NewNetworkNamespace()) != 0
+            Simple = config.PermissionMode != "fine"
+            Home = core.Variable("HOME")
+            Session = text.Copy(session.Id)
+            Shell = -1
+            Shares = core.HostBackedShares(core.Variable("HOME"), false, config.ExtraBindMounts)
+            Trusted = core.TrustedDevDirs(policy, false)
+        }, started.Process)
+    } else {
+        linux.WaitFor(started.Process)
+    }
+    const ended = waited else {
         core.SetSessionState(&session, "stopped")
         return 1
     }
@@ -232,3 +264,4 @@ fn runDeveloperAdmin(verb String, storageDir String) i32 {
         }
     }
 }
+

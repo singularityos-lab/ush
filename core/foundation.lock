@@ -1,7 +1,7 @@
 format foundation.lock/v1
 root ush.core 0.2.0
 target linux
-package linux 0.2.13 sha256:ed4eb2c26287d1072aa071b237dbeb63637c87ae9a03db447ba42846ebfaf7cb registry foundation
+package linux 0.2.15 sha256:5a991b4eb3ad974561a6587c7e9478b3f06cffe2ce32c7eb3ced509eac509d6a registry foundation
 package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
 edge linux texts
 edge ush.core linux

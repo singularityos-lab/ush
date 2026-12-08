@@ -4,14 +4,7 @@ import linux
 import std.format
 import std.text
 import std.time
-
-fn pad(value i64, width u64) String {
-    var shown = format.I64(value)
-    while text.ByteLen(shown) < width {
-        shown = "0" + shown
-    }
-    shown
-}
+import ush.core
 
 fn nowLocal() linux.LocalTime {
     const seconds = match i64.From(time.Now().Unix()) {
@@ -34,7 +27,8 @@ fn nowLocal() linux.LocalTime {
 }
 
 fn DayStamp(moment linux.LocalTime) String {
-    pad(moment.Year, 4) + "-" + pad(moment.Month, 2) + "-" + pad(moment.Day, 2)
+    core.PadNumber(moment.Year, 4) + "-" + core.PadNumber(moment.Month, 2) + "-" +
+        core.PadNumber(moment.Day, 2)
 }
 
 fn TimeStamp(moment linux.LocalTime) String {
@@ -44,6 +38,9 @@ fn TimeStamp(moment linux.LocalTime) String {
         sign = "-"
         offset = 0 - offset
     }
-    DayStamp(moment) + "T" + pad(moment.Hour, 2) + ":" + pad(moment.Minute, 2) + ":" +
-        pad(moment.Second, 2) + sign + pad(offset / 3600, 2) + ":" + pad(offset % 3600 / 60, 2)
+    const clock = core.PadNumber(moment.Hour, 2) + ":" + core.PadNumber(moment.Minute, 2) + ":" +
+        core.PadNumber(moment.Second, 2)
+    const hours = core.PadNumber(offset / 3600, 2)
+    const zone = sign + hours + ":" + core.PadNumber(offset % 3600 / 60, 2)
+    DayStamp(moment) + "T" + clock + zone
 }

@@ -13,4 +13,3 @@ typescript
 
 # build artifacts
 *.so
-internal/preload/ush-chown-shim.so

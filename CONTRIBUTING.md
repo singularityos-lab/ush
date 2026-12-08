@@ -12,7 +12,7 @@ make test
 ```
 
 `make build` compiles the `LD_PRELOAD` shim from
-`internal/preload/csrc/ush-chown-shim.c` into a prebuilt `.so` and builds `ush`
+`native/ush-chown-shim.c` into a prebuilt `.so` and builds `ush`
 and `ush-broker` into `build/` with the Foundation package tool, so run it after
 a fresh clone. The same C source is embedded in the binary and compiled at
 runtime inside the guest when a compiler is available; the prebuilt `.so` is the

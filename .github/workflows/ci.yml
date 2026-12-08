@@ -47,7 +47,7 @@ jobs:
       - name: Build
         run: "$RUNNER_TEMP/foundation" build . -o dist
       - name: Shim source compiles
-        run: cc -shared -fPIC -o "$RUNNER_TEMP/ush-chown-shim.so" internal/preload/csrc/ush-chown-shim.c
+        run: cc -shared -fPIC -o "$RUNNER_TEMP/ush-chown-shim.so" native/ush-chown-shim.c
       - uses: actions/upload-artifact@v4
         with:
           name: ush-${{ github.sha }}

@@ -15,11 +15,12 @@ all: build
 build: build-shim build-programs
 
 CC ?= cc
-SHIM_SRC := internal/preload/csrc/ush-chown-shim.c
-SHIM_SO  := internal/preload/ush-chown-shim.so
+SHIM_SRC := native/ush-chown-shim.c
+SHIM_SO  := $(BUILD_DIR)/ush-chown-shim.so
 
 build-shim:
 	@echo "-> build LD_PRELOAD shim"
+	@mkdir -p $(BUILD_DIR)
 	@$(CC) -shared -fPIC -O2 -o $(SHIM_SO) $(SHIM_SRC)
 
 build-programs:
@@ -35,7 +36,7 @@ install: build
 	@ln -sf $(BINARY_USH) $(INSTALL_DIR)/dsh
 	@echo "  link the guest commands to ush in $(INSTALL_DIR)/../lib/ush/bin"
 	@mkdir -p $(INSTALL_DIR)/../lib/ush/bin
-	@for tool in perm cpak; do ln -sf $(INSTALL_DIR)/$(BINARY_USH) $(INSTALL_DIR)/../lib/ush/bin/$$tool; done
+	@for tool in perm cpak run restart dsh; do ln -sf $(INSTALL_DIR)/$(BINARY_USH) $(INSTALL_DIR)/../lib/ush/bin/$$tool; done
 	@echo "  install prebuilt LD_PRELOAD shim to $(INSTALL_DIR)/../lib/ush"
 	@mkdir -p $(INSTALL_DIR)/../lib/ush
 	@install -m 644 $(SHIM_SO) $(INSTALL_DIR)/../lib/ush/ush-chown-shim.so
@@ -88,4 +89,4 @@ kill:
 	@pkill -TERM -x $(BINARY_BROKER) 2>/dev/null || true
 
 clean:
-	@rm -rf $(BUILD_DIR) $(SHIM_SO)
+	@rm -rf $(BUILD_DIR)

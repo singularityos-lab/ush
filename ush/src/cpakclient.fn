@@ -1,0 +1,207 @@
+package ush
+
+import linux
+import std.bytes
+import std.collections
+import std.json
+import std.parse
+import std.text
+import texts
+import ush.core
+
+fn RunCpak(arguments texts.List) i32 {
+    const parsed = core.ParseCpakRequest(arguments)
+    const wanted = match parsed {
+        Ok(found): found
+        Err(reason): {
+            core.Complain("cpak: " + reason + "\n")
+            return 1
+        }
+    }
+    const socket = core.BrokerSocketPath()
+    const connection = linux.ConnectLocal(socket, core.DialMilliseconds()) else error {
+        core.Complain("cpak: broker: dial " + socket + ": " + linux.Describe(error) + "\n")
+        return 1
+    }
+    const code = cpakSession(connection, wanted)
+    linux.CloseDescriptor(connection)
+    code
+}
+
+fn cpakSession(connection i32, wanted core.CpakRequest) i32 {
+    var request = core.NewBrokerRequest("Cpak")
+    request.Session = core.Variable("USH_SESSION_ID")
+    request.HasCpak = true
+    request.Cpak = wanted.Copy()
+    match linux.WriteAll(connection, bytes.FromText(core.RequestLine(request))) {
+        Ok: {}
+        Err(error): {
+            core.Complain("cpak: broker: " + linux.Describe(error) + "\n")
+            return 1
+        }
+    }
+    const first = core.ReadBrokerLine(connection, core.PermissionMilliseconds())
+    const line = match first {
+        Ok(found): found
+        Err(reason): {
+            core.Complain("cpak: " + reason + "\n")
+            return 1
+        }
+    }
+    const reply = match core.ParseResponseLine(line) {
+        Some(found): found
+        None: {
+            core.Complain("cpak: broker: unreadable reply\n")
+            return 1
+        }
+    }
+    if reply.Error != "" {
+        core.Complain("cpak: " + reply.Error + "\n")
+        return 1
+    }
+    if !reply.Ok {
+        core.Complain("cpak: broker did not authorize the request\n")
+        return 1
+    }
+    const output = linux.Pipe() else error {
+        core.Complain("cpak: " + linux.Describe(error) + "\n")
+        return 1
+    }
+    const errors = linux.Pipe() else error {
+        linux.CloseDescriptor(output.Reader)
+        linux.CloseDescriptor(output.Writer)
+        core.Complain("cpak: " + linux.Describe(error) + "\n")
+        return 1
+    }
+    var streams = collections.NewQueue<i32>()
+    streams.Enqueue(0)
+    streams.Enqueue(output.Writer)
+    streams.Enqueue(errors.Writer)
+    const handed = linux.WriteWithDescriptors(connection, bytes.FromText("\0"), $streams)
+    linux.CloseDescriptor(output.Writer)
+    linux.CloseDescriptor(errors.Writer)
+    match handed {
+        Ok(count): {}
+        Err(error): {
+            linux.CloseDescriptor(output.Reader)
+            linux.CloseDescriptor(errors.Reader)
+            core.Complain("cpak: broker: " + linux.Describe(error) + "\n")
+            return 1
+        }
+    }
+    const relayed = relayCpak(connection, output.Reader, errors.Reader)
+    linux.CloseDescriptor(output.Reader)
+    linux.CloseDescriptor(errors.Reader)
+    match relayed {
+        Ok(line): cpakResult(line)
+        Err(reason): {
+            core.Complain("cpak: " + reason + "\n")
+            1
+        }
+    }
+}
+
+fn pump(from i32, to i32) bool {
+    const chunk = linux.ReadSome(from, 65536) else {
+        return false
+    }
+    const size = match chunk.Len() {
+        Ok(found): found
+        Err(problem): 0
+    }
+    if size == 0 return false
+    discard linux.WriteAll(to, chunk)
+    true
+}
+
+fn relayCpak(connection i32, output i32, errors i32) Result<String, String> {
+    const poller = linux.NewPoller() else error {
+        return .Err(linux.Describe(error))
+    }
+    discard poller.Watch(connection, 1)
+    discard poller.Watch(output, 2)
+    discard poller.Watch(errors, 3)
+    var outputOpen = true
+    var errorsOpen = true
+    var collected = ""
+    var result = ""
+    var finished = false
+    var deadline u64 = 0
+    while outputOpen || errorsOpen || !finished {
+        var wait i64 = 60000
+        if finished {
+            const now = linux.MonotonicMicroseconds()
+            if now >= deadline break
+            wait = match i64.From((deadline - now) / 1000 + 1) {
+                Ok(found): found
+                Err(problem): 1
+            }
+        }
+        const ready = poller.Wait(wait) else error {
+            return .Err(linux.Describe(error))
+        }
+        if ready.TimedOut continue
+        if ready.Token == 2 && !pump(output, 1) {
+            outputOpen = false
+            discard poller.Forget(output)
+        }
+        if ready.Token == 3 && !pump(errors, 2) {
+            errorsOpen = false
+            discard poller.Forget(errors)
+        }
+        if ready.Token == 1 {
+            const chunk = linux.ReadSome(connection, 65536) else error {
+                return .Err("broker: " + linux.Describe(error))
+            }
+            const piece = chunk.Text() else {
+                return .Err("broker: reply is not text")
+            }
+            discard poller.Forget(connection)
+            if text.ByteLen(piece) == 0 && !finished {
+                return .Err("broker: connection closed")
+            }
+            collected = collected + piece
+            const split = texts.Cut(collected, "\n")
+            if split.Found {
+                result = text.Copy(split.Before)
+                finished = true
+                deadline = linux.MonotonicMicroseconds() + 1000000
+            }
+            if !split.Found {
+                discard poller.Watch(connection, 1)
+            }
+        }
+    }
+    if !finished return .Err("broker: connection closed")
+    .Ok(result)
+}
+
+fn cpakResult(line String) i32 {
+    const parsed = json.Parse(line) else {
+        core.Complain("cpak: broker: unreadable result\n")
+        return 1
+    }
+    var object = match parsed {
+        Object(found): found
+        _: {
+            core.Complain("cpak: broker: unreadable result\n")
+            return 1
+        }
+    }
+    var problem = ""
+    core.JSONText(&object, "error", &problem)
+    if problem != "" {
+        core.Complain("cpak: " + problem + "\n")
+        return 1
+    }
+    match object.Take("code") {
+        Some(value): match value {
+            Number(found): match parse.I32(found) {
+                Ok(code): code
+                Err(failure): 1
+            }
+            _: 1
+        }
+        None: 1
+    }
+}

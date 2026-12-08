@@ -29,8 +29,8 @@ fn main() i32 {
         return 1
     }
     const socket = core.BrokerSocketPath()
-    if !core.MakeTree(socketFolder(socket), 448) {
-        Note("broker: socket dir: cannot create " + socketFolder(socket))
+    if !core.MakeTree(core.DirName(socket), 448) {
+        Note("broker: socket dir: cannot create " + core.DirName(socket))
         return 1
     }
     discard linux.RemovePath(socket)
@@ -69,13 +69,3 @@ fn main() i32 {
     0
 }
 
-fn socketFolder(path String) String {
-    const parts = texts.Split(path, 47)
-    var kept = texts.NewList()
-    var index = 0
-    while index + 1 < parts.Len() {
-        kept.Append(parts.At(index))
-        index += 1
-    }
-    texts.Join(kept, "/")
-}

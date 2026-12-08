@@ -33,7 +33,7 @@ fn CallBroker(request BrokerRequest, milliseconds i64) Result<BrokerResponse, St
             return .Err("broker: " + linux.Describe(error))
         }
     }
-    const line = readLine(connection, milliseconds)
+    const line = ReadBrokerLine(connection, milliseconds)
     linux.CloseDescriptor(connection)
     match line {
         Ok(found): match ParseResponseLine(found) {
@@ -44,7 +44,7 @@ fn CallBroker(request BrokerRequest, milliseconds i64) Result<BrokerResponse, St
     }
 }
 
-fn readLine(descriptor i32, milliseconds i64) Result<String, String> {
+fn ReadBrokerLine(descriptor i32, milliseconds i64) Result<String, String> {
     const poller = linux.NewPoller() else error {
         return .Err("broker: " + linux.Describe(error))
     }

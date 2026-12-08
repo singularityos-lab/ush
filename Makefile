@@ -33,6 +33,9 @@ install: build
 	@if [ -f $(BUILD_DIR)/$(BINARY_BROKER) ]; then install -m 755 $(BUILD_DIR)/$(BINARY_BROKER) $(INSTALL_DIR)/$(BINARY_BROKER); fi
 	@echo "  link dsh (developer profile) to ush"
 	@ln -sf $(BINARY_USH) $(INSTALL_DIR)/dsh
+	@echo "  link the guest commands to ush in $(INSTALL_DIR)/../lib/ush/bin"
+	@mkdir -p $(INSTALL_DIR)/../lib/ush/bin
+	@for tool in perm cpak; do ln -sf $(INSTALL_DIR)/$(BINARY_USH) $(INSTALL_DIR)/../lib/ush/bin/$$tool; done
 	@echo "  install prebuilt LD_PRELOAD shim to $(INSTALL_DIR)/../lib/ush"
 	@mkdir -p $(INSTALL_DIR)/../lib/ush
 	@install -m 644 $(SHIM_SO) $(INSTALL_DIR)/../lib/ush/ush-chown-shim.so
@@ -55,6 +58,7 @@ uninstall:
 	fi
 	@rm -f $(INSTALL_DIR)/$(BINARY_USH) $(INSTALL_DIR)/$(BINARY_BROKER) $(INSTALL_DIR)/dsh
 	@rm -f $(INSTALL_DIR)/../lib/ush/ush-chown-shim.so
+	@rm -rf $(INSTALL_DIR)/../lib/ush/bin
 	@echo "OK removed"
 
 test:

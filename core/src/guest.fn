@@ -85,6 +85,7 @@ fn GuestStartDirectory(home String, start String) String {
 fn RunShellStage(command String, profile Profile) i32 {
     discard linux.SetEnvironment(StageVariable(), "")
     discard linux.SetEnvironment("SHELL", "/usr/bin/fnsh")
+    addGuestTools()
     if command != "" {
         const compact = linux.FindProgram("fnsh-sh-compact")
         if compact == "" {
@@ -112,6 +113,25 @@ fn RunShellStage(command String, profile Profile) i32 {
     const failed = linux.Execute(fnsh, ArgumentVector(vector))
     Complain("ush: cannot run fnsh: " + linux.Describe(failed) + "\n")
     127
+}
+
+fn GuestToolsFolder(executable String) String {
+    const bin = DirName(executable)
+    DirName(bin) + "/lib/ush/bin"
+}
+
+fn addGuestTools() void {
+    const executable = linux.ReadLink("/proc/self/exe") else {
+        return
+    }
+    const folder = GuestToolsFolder(executable)
+    if !IsDirectory(folder) return
+    const current = Variable("PATH")
+    if current == "" {
+        discard linux.SetEnvironment("PATH", folder + ":/usr/local/bin:/usr/bin:/bin")
+        return
+    }
+    discard linux.SetEnvironment("PATH", folder + ":" + current)
 }
 
 fn PrintBanner(profile Profile) void {

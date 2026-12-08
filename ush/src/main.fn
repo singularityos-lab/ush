@@ -16,6 +16,7 @@ fn main(args [String]) i32 {
     const tool = toolOf(arguments)
     if tool == "perm" return RunPerm(toolArguments(arguments))
     if tool == "--open-uri" return RunOpenURI(toolArguments(arguments))
+    if tool == "cpak" return RunCpak(toolArguments(arguments))
     const self = linux.ReadLink("/proc/self/exe") else {
         core.Complain("ush: cannot find its own executable\n")
         return 1
@@ -56,16 +57,18 @@ fn main(args [String]) i32 {
 
 fn toolOf(arguments texts.List) String {
     const invoked = core.BaseName(linux.InvokedAs())
-    if invoked == "perm" return invoked
+    if invoked == "perm" || invoked == "cpak" return invoked
     if arguments.Len() >= 1 && arguments.At(0) == "perm" return "perm"
     if arguments.Len() >= 1 && arguments.At(0) == "--open-uri" return "--open-uri"
+    if arguments.Len() >= 1 && arguments.At(0) == "cpak" return "cpak"
     ""
 }
 
 fn toolArguments(arguments texts.List) texts.List {
     var rest = texts.NewList()
     var index = 0
-    if core.BaseName(linux.InvokedAs()) != "perm" {
+    const invoked = core.BaseName(linux.InvokedAs())
+    if invoked != "perm" && invoked != "cpak" {
         index = 1
     }
     while index < arguments.Len() {

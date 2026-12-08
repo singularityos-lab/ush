@@ -97,3 +97,29 @@ fn CpakArguments(request CpakRequest) Result<texts.List, String> {
     }
     .Ok(arguments)
 }
+
+fn CpakUsage() String {
+    "supported: cpak doctor|list; cpak install <https://github.com/owner/repo>; " +
+        "cpak install --flatpak <app.id>; cpak run|update|remove <package>"
+}
+
+fn ParseCpakRequest(arguments texts.List) Result<CpakRequest, String> {
+    var request = CpakRequest { Operation = "" Package = "" Flatpak = false }
+    if arguments.Len() > 0 {
+        request.Operation = text.Copy(arguments.At(0))
+    }
+    const flatpak = arguments.Len() == 3 && arguments.At(0) == "install" &&
+        arguments.At(1) == "--flatpak"
+    if arguments.Len() == 2 {
+        request.Package = text.Copy(arguments.At(1))
+    }
+    if flatpak {
+        request.Flatpak = true
+        request.Package = text.Copy(arguments.At(2))
+    }
+    if arguments.Len() > 3 || (arguments.Len() == 3 && !flatpak) return .Err(CpakUsage())
+    match CpakArguments(request) {
+        Ok(found): .Ok(request)
+        Err(reason): .Err(reason)
+    }
+}

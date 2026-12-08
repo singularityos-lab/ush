@@ -190,3 +190,40 @@ test "a broker request and reply survive the line protocol" {
         None: fail("response did not parse")
     }
 }
+
+fn cpakAccepts(line String) bool {
+    match ParseCpakRequest(texts.Fields(line)) {
+        Ok(request): true
+        Err(reason): false
+    }
+}
+
+test "the guest cpak command takes only the operations the broker runs" {
+    expect(cpakAccepts("doctor"))
+    expect(cpakAccepts("list"))
+    expect(cpakAccepts("install https://github.com/Containerpak/bottles"))
+    expect(cpakAccepts("install --flatpak com.usebottles.bottles"))
+    expect(cpakAccepts("run bottles"))
+    expect(cpakAccepts("update bottles"))
+    expect(cpakAccepts("remove bottles"))
+    expect(!cpakAccepts(""))
+    expect(!cpakAccepts("shell bottles"))
+    expect(!cpakAccepts("run bottles /bin/sh"))
+    expect(!cpakAccepts("install /home/user/file"))
+    expect(!cpakAccepts("install https://evil.test/app"))
+    expect(!cpakAccepts("install https://github.com/a/b?x=y"))
+    expect(!cpakAccepts("install https://github.com/a/%62"))
+    expect(!cpakAccepts("install --flatpak /etc/passwd"))
+    expect(!cpakAccepts("remove bottles --purge"))
+    expect(!cpakAccepts("update"))
+    expect(!cpakAccepts("doctor --json"))
+    expect(!cpakAccepts("run a;id"))
+    expect(!cpakAccepts("run ../b"))
+    expect(!cpakAccepts("run -b"))
+}
+
+test "the guest commands live next to the ush binary" {
+    expect(DirName("/usr/bin/ush") == "/usr/bin")
+    expect(GuestToolsFolder("/usr/bin/ush") == "/usr/lib/ush/bin")
+    expect(GuestToolsFolder("/home/u/.local/bin/ush") == "/home/u/.local/lib/ush/bin")
+}

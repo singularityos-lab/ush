@@ -22,6 +22,17 @@ fn ResolveProfile() Profile {
     Profile { Developer = false Name = "ush" }
 }
 
+fn DirName(path String) String {
+    const parts = texts.Split(path, 47)
+    var kept = texts.NewList()
+    var index = 0
+    while index + 1 < parts.Len() {
+        kept.Append(text.Copy(parts.At(index)))
+        index += 1
+    }
+    texts.Join(kept, "/")
+}
+
 fn BaseName(path String) String {
     const parts = texts.Split(path, 47)
     if parts.Len() == 0 return text.Copy(path)

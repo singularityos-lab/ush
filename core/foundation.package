@@ -4,5 +4,5 @@ version 0.2.0
 sdk ^1.1.0
 source src
 test_source tests
-dependency linux ^0.2.11 registry foundation
+dependency linux ^0.2.12 registry foundation
 dependency texts ^0.1.13 registry foundation

@@ -86,6 +86,9 @@ fn RunShellStage(command String, profile Profile) i32 {
     discard linux.SetEnvironment(StageVariable(), "")
     discard linux.SetEnvironment("SHELL", "/usr/bin/fnsh")
     addGuestTools()
+    if !profile.Developer {
+        ConfineGuest(Variable("HOME"), Variable("XDG_RUNTIME_DIR"), Variable("USH_STORAGE_DIR"))
+    }
     if command != "" {
         const compact = linux.FindProgram("fnsh-sh-compact")
         if compact == "" {

@@ -1,0 +1,128 @@
+package ush.core
+
+import linux
+import texts
+
+fn GuestWritablePaths(home String, runtime String, storage String) texts.List {
+    var paths = texts.Fields("/tmp /run /var /etc /dev")
+    if home != "" {
+        paths.Append(home + "")
+    }
+    if runtime != "" && runtime != home {
+        paths.Append(runtime + "")
+    }
+    if storage != "" {
+        paths.Append(storage + "")
+    }
+    paths
+}
+
+fn GuestRefusedCalls() texts.List {
+    texts.Fields(
+        "ptrace kexec_load kexec_file_load bpf setns perf_event_open io_uring_setup " +
+        "open_tree move_mount fsopen fsconfig fsmount fspick mount_setattr"
+    )
+}
+
+fn JailRefusedCalls() texts.List {
+    texts.Fields(
+        "ptrace kexec_load kexec_file_load bpf setns perf_event_open " +
+        "open_tree move_mount fsopen fsconfig fsmount fspick mount_setattr"
+    )
+}
+
+fn refuseAll(&filter linux.SeccompFilter, names texts.List) void {
+    var index = 0
+    while index < names.Len() {
+        match linux.SyscallNumber(names.At(index)) {
+            Some(number): filter.Refuse(number)
+            None: {}
+        }
+        index += 1
+    }
+}
+
+fn LandlockMissingWarning() String {
+    "USH WARNING: Landlock is unavailable on this kernel.\n" +
+        "  The filesystem containment boundary is NOT enforced; ush is relying\n" +
+        "  on namespaces + seccomp only. Rebuild the kernel with\n" +
+        "  CONFIG_SECURITY_LANDLOCK=y and \"landlock\" in CONFIG_LSM.\n"
+}
+
+fn applyLandlock(home String, runtime String, storage String) String {
+    const version = match linux.LandlockVersion() {
+        Ok(found): found
+        Err(error): {
+            return "Landlock not supported by kernel: " + linux.Describe(error)
+        }
+    }
+    const handled = linux.LandlockFileRights(version)
+    const rules = linux.NewLandlockRules(handled) else error {
+        return "landlock_create_ruleset: " + linux.Describe(error)
+    }
+    discard rules.Allow("/", linux.LandlockReadOnly())
+    const writable = GuestWritablePaths(home, runtime, storage)
+    var index = 0
+    while index < writable.Len() {
+        discard rules.Allow(writable.At(index), handled)
+        index += 1
+    }
+    match linux.ForbidNewPrivileges() {
+        Ok: {}
+        Err(error): {
+            rules.Close()
+            return "PR_SET_NO_NEW_PRIVS: " + linux.Describe(error)
+        }
+    }
+    const enforced = rules.Enforce()
+    rules.Close()
+    match enforced {
+        Ok: ""
+        Err(error): "landlock_restrict_self: " + linux.Describe(error)
+    }
+}
+
+fn installGuestFilter() String {
+    match linux.ForbidNewPrivileges() {
+        Ok: {}
+        Err(error): {
+            return "PR_SET_NO_NEW_PRIVS: " + linux.Describe(error)
+        }
+    }
+    var filter = linux.NewSeccompFilter()
+    refuseAll(&filter, GuestRefusedCalls())
+    match filter.Install(linux.SeccompSynchronize()) {
+        Ok(listener): ""
+        Err(error): "seccomp filter: " + linux.Describe(error)
+    }
+}
+
+fn ConfineGuest(home String, runtime String, storage String) void {
+    const landlock = applyLandlock(home, runtime, storage)
+    if landlock != "" {
+        Complain("ush: security: Landlock not applied: " + landlock + "\n")
+    }
+    const filter = installGuestFilter()
+    if filter != "" {
+        Complain("ush: security: seccomp block filter not installed: " + filter + "\n")
+    }
+}
+
+fn ConfineJail(allowNetwork bool) String {
+    match linux.ForbidNewPrivileges() {
+        Ok: {}
+        Err(error): {
+            return "PR_SET_NO_NEW_PRIVS: " + linux.Describe(error)
+        }
+    }
+    var filter = linux.NewSeccompFilter()
+    refuseAll(&filter, JailRefusedCalls())
+    if !allowNetwork {
+        filter.CloseSocketDomain(2)
+        filter.CloseSocketDomain(10)
+    }
+    match filter.Install(linux.SeccompSynchronize()) {
+        Ok(listener): ""
+        Err(error): "jail seccomp: " + linux.Describe(error)
+    }
+}

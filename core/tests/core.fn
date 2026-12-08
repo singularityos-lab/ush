@@ -2,6 +2,7 @@ package ush.core
 
 import linux
 import std.bytes
+import std.format
 import std.fs
 import std.text
 import texts
@@ -226,4 +227,82 @@ test "the guest commands live next to the ush binary" {
     expect(DirName("/usr/bin/ush") == "/usr/bin")
     expect(GuestToolsFolder("/usr/bin/ush") == "/usr/lib/ush/bin")
     expect(GuestToolsFolder("/home/u/.local/bin/ush") == "/home/u/.local/lib/ush/bin")
+}
+
+fn confinedWrite(path String) bool {
+    match linux.WriteWhole(path, bytes.FromText("x")) {
+        Ok: true
+        Err(error): false
+    }
+}
+
+fn confinedChild(home String, outside String) i32 {
+    ConfineGuest(home, "", "")
+    if !confinedWrite(home + "/kept") return 30
+    if confinedWrite(outside + "/lost") return 31
+    match linux.ReadLink("/proc/self/exe") {
+        Ok(found): {}
+        Err(error): {
+            return 32
+        }
+    }
+    const refused = ConfineJail(false)
+    if refused != "" return 33
+    match linux.ListenInternet("127.0.0.1:0") {
+        Ok(descriptor): {
+            return 34
+        }
+        Err(error): {}
+    }
+    0
+}
+
+test "a confined guest writes only to its own places and loses the network in a jail" {
+    match linux.LandlockVersion() {
+        Ok(version): {}
+        Err(error): {
+            return
+        }
+    }
+    const base = Variable("TMPDIR") + "/confine-" + format.U64(linux.MonotonicMicroseconds())
+    const home = base + "/home"
+    const outside = base + "/outside"
+    discard linux.MakeDirectory(base, 448)
+    discard linux.MakeDirectory(home, 448)
+    discard linux.MakeDirectory(outside, 448)
+    const child = linux.Fork() else {
+        panic("cannot fork")
+    }
+    if child == 0 {
+        linux.ExitNow(confinedChild(home, outside))
+    }
+    const ended = linux.WaitFor(child) else {
+        panic("cannot wait")
+    }
+    expect(ended.Code == 0)
+    expect(confinedWrite(outside + "/after"))
+    discard linux.RemovePath(home + "/kept")
+    discard linux.RemovePath(outside + "/after")
+    discard linux.RemovePath(home)
+    discard linux.RemovePath(outside)
+    discard linux.RemovePath(base)
+}
+
+test "the guest refuses the calls that reach the host" {
+    const names = GuestRefusedCalls()
+    var found = 0
+    var index = 0
+    while index < names.Len() {
+        match linux.SyscallNumber(names.At(index)) {
+            Some(number): {
+                found += 1
+            }
+            None: {}
+        }
+        index += 1
+    }
+    expect(found == names.Len())
+    const writable = GuestWritablePaths("/home/u", "/run/user/1", "/home/u/.local/share/ush")
+    expect(writable.Len() == 8)
+    expect(GuestWritablePaths("/h", "/h", "").Len() == 6)
 }

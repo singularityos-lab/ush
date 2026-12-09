@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -57,14 +56,26 @@ type CompatProfile struct {
 }
 
 // Checker runs compatibility diagnostics for a package.
+// Source is the dpkg database a package was installed into: the guest's
+// package root, which the host /var/lib/dpkg knows nothing about.
+type Source interface {
+	// DpkgQuery runs dpkg-query against the database.
+	DpkgQuery(args ...string) (string, error)
+	// AdminDir is the dpkg database folder.
+	AdminDir() string
+	// InstallRoot is where the package files were installed.
+	InstallRoot() string
+}
+
 type Checker struct {
 	stdout io.Writer
 	stderr io.Writer
+	src    Source
 }
 
 // NewChecker creates a new Checker.
-func NewChecker(stdout, stderr io.Writer) *Checker {
-	return &Checker{stdout: stdout, stderr: stderr}
+func NewChecker(stdout, stderr io.Writer, src Source) *Checker {
+	return &Checker{stdout: stdout, stderr: stderr, src: src}
 }
 
 // CheckPackage analyzes the compatibility of an installed package.
@@ -76,11 +87,9 @@ func (c *Checker) CheckPackage(ctx context.Context, pkgName string) (*CompatProf
 	}
 
 	// Check whether the package is installed.
-	if _, err := exec.LookPath("dpkg"); err == nil {
-		out, err := exec.CommandContext(ctx, "dpkg", "-s", pkgName).Output()
-		if err != nil || !strings.Contains(string(out), "Status: install ok installed") {
-			return profile, fmt.Errorf("package %s not installed", pkgName)
-		}
+	out, err := c.src.DpkgQuery("-s", pkgName)
+	if err != nil || !strings.Contains(out, "Status: install ok installed") {
+		return profile, fmt.Errorf("package %s not installed", pkgName)
 	}
 
 	checks := []struct {
@@ -106,7 +115,7 @@ func (c *Checker) CheckPackage(ctx context.Context, pkgName string) (*CompatProf
 }
 
 func (c *Checker) checkSystemBus(pkg string) (IncompatibilityReason, bool) {
-	files, _ := dpkgListFiles(pkg)
+	files, _ := c.dpkgListFiles(pkg)
 	for _, f := range files {
 		if strings.Contains(f, "/dbus-1/system.d/") ||
 			strings.Contains(f, "/dbus-1/system-services/") {
@@ -114,7 +123,7 @@ func (c *Checker) checkSystemBus(pkg string) (IncompatibilityReason, bool) {
 		}
 	}
 	for _, script := range []string{"postinst", "preinst"} {
-		path := fmt.Sprintf("/var/lib/dpkg/info/%s.%s", pkg, script)
+		path := filepath.Join(c.src.AdminDir(), "info", pkg+"."+script)
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
@@ -127,7 +136,7 @@ func (c *Checker) checkSystemBus(pkg string) (IncompatibilityReason, bool) {
 }
 
 func (c *Checker) checkSystemdSystem(pkg string) (IncompatibilityReason, bool) {
-	files, _ := dpkgListFiles(pkg)
+	files, _ := c.dpkgListFiles(pkg)
 	for _, f := range files {
 		if strings.Contains(f, "/systemd/system/") {
 			return ReasonNeedsSystemd, true
@@ -137,7 +146,7 @@ func (c *Checker) checkSystemdSystem(pkg string) (IncompatibilityReason, bool) {
 }
 
 func (c *Checker) checkKernelModule(pkg string) (IncompatibilityReason, bool) {
-	files, _ := dpkgListFiles(pkg)
+	files, _ := c.dpkgListFiles(pkg)
 	for _, f := range files {
 		if strings.HasSuffix(f, ".ko") || strings.Contains(f, "/kernel/") {
 			return ReasonNeedsKernelModule, true
@@ -147,13 +156,13 @@ func (c *Checker) checkKernelModule(pkg string) (IncompatibilityReason, bool) {
 }
 
 func (c *Checker) checkSetuid(pkg string) (IncompatibilityReason, bool) {
-	files, _ := dpkgListFiles(pkg)
+	files, _ := c.dpkgListFiles(pkg)
 	for _, f := range files {
-		info, err := os.Stat(f)
+		info, err := os.Lstat(filepath.Join(c.src.InstallRoot(), f))
 		if err != nil {
 			continue
 		}
-		if info.Mode()&0o6000 != 0 {
+		if info.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
 			return ReasonNeedsSetuid, true
 		}
 	}
@@ -162,7 +171,7 @@ func (c *Checker) checkSetuid(pkg string) (IncompatibilityReason, bool) {
 
 func (c *Checker) checkProcAccess(pkg string) (IncompatibilityReason, bool) {
 	for _, script := range []string{"postinst", "preinst", "postrm"} {
-		path := fmt.Sprintf("/var/lib/dpkg/info/%s.%s", pkg, script)
+		path := filepath.Join(c.src.AdminDir(), "info", pkg+"."+script)
 		data, err := os.ReadFile(path)
 		if err != nil {
 			continue
@@ -242,14 +251,14 @@ func (c *Checker) Report(w io.Writer, profile *CompatProfile) {
 }
 
 // RunTestSuite runs the compatibility test suite for the package runtime.
-func RunTestSuite(ctx context.Context, stdout io.Writer) error {
+func RunTestSuite(ctx context.Context, stdout io.Writer, src Source) error {
 	testPkgs := []string{
 		"curl", "wget", "git", "htop", "vim", "nano",
 		"python3", "nodejs", "sqlite3",
 		"nginx", "openssh-client",
 	}
 
-	checker := NewChecker(stdout, stdout)
+	checker := NewChecker(stdout, stdout, src)
 	fmt.Fprintf(stdout, "=== USH compat test suite ===\n\n")
 
 	results := map[CompatLevel]int{}
@@ -270,8 +279,8 @@ func RunTestSuite(ctx context.Context, stdout io.Writer) error {
 }
 
 // TestMaintainerScript statically analyzes a maintainer script.
-func TestMaintainerScript(ctx context.Context, pkg, scriptName string, w io.Writer) error {
-	scriptPath := filepath.Join("/var/lib/dpkg/info", pkg+"."+scriptName)
+func TestMaintainerScript(ctx context.Context, src Source, pkg, scriptName string, w io.Writer) error {
+	scriptPath := filepath.Join(src.AdminDir(), "info", pkg+"."+scriptName)
 	if _, err := os.Stat(scriptPath); err != nil {
 		return fmt.Errorf("script not found: %s", scriptPath)
 	}
@@ -307,13 +316,13 @@ func TestMaintainerScript(ctx context.Context, pkg, scriptName string, w io.Writ
 	return nil
 }
 
-func dpkgListFiles(pkg string) ([]string, error) {
-	out, err := exec.Command("dpkg", "-L", pkg).Output()
+func (c *Checker) dpkgListFiles(pkg string) ([]string, error) {
+	out, err := c.src.DpkgQuery("-L", pkg)
 	if err != nil {
 		return nil, err
 	}
 	var files []string
-	for _, line := range strings.Split(string(out), "\n") {
+	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
 		if line != "" && line != "/" {
 			files = append(files, line)

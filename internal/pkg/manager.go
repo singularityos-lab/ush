@@ -501,10 +501,7 @@ func (m *Manager) Burn(ctx context.Context, stdout, stderr io.Writer, pkgs []str
 
 		// Remove the package's files from where dpkg installed them: the
 		// pkgroot when there is one, otherwise the persistent upper layer.
-		root := m.layerMgr.PersistentUpper()
-		if m.pkgPrefix != "" {
-			root = m.pkgPrefix
-		}
+		root := m.InstallRoot()
 		burned := 0
 		for _, f := range files {
 			upperPath := filepath.Join(root, f)
@@ -1482,4 +1479,23 @@ func (m *Manager) dpkgQuery(args ...string) (string, error) {
 	cmd.Env = env
 	out, err := cmd.Output()
 	return string(out), err
+}
+
+// DpkgQuery runs dpkg-query against the package root database.
+func (m *Manager) DpkgQuery(args ...string) (string, error) {
+	return m.dpkgQuery(args...)
+}
+
+// AdminDir is the dpkg database packages are installed into.
+func (m *Manager) AdminDir() string {
+	return m.adminDir()
+}
+
+// InstallRoot is where package files land: the package root when there is
+// one, otherwise the persistent upper layer.
+func (m *Manager) InstallRoot() string {
+	if m.pkgPrefix != "" {
+		return m.pkgPrefix
+	}
+	return m.layerMgr.PersistentUpper()
 }

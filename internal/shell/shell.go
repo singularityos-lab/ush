@@ -1004,11 +1004,11 @@ func completePermCategories(prefix string) []string {
 
 // pkgCompat implements 'pkg compat [package]'.
 func (sh *Shell) pkgCompat(ctx context.Context, hc interp.HandlerContext, args []string) error {
-	checker := compat.NewChecker(hc.Stdout, hc.Stderr)
+	checker := compat.NewChecker(hc.Stdout, hc.Stderr, sh.pkgMgr)
 
 	if len(args) == 0 {
 		// Full test suite.
-		return compat.RunTestSuite(ctx, hc.Stdout)
+		return compat.RunTestSuite(ctx, hc.Stdout, sh.pkgMgr)
 	}
 
 	// Single package analysis.

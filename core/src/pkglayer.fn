@@ -41,7 +41,9 @@ fn guestUsr(guest GuestFs) bool {
         return false
     }
     const pkgUsr = pkgroot + "/usr"
-    MirrorUsrLinks("/usr", pkgUsr)
+    MirrorFolderLinks("/usr", pkgUsr, "/usr")
+    MirrorFolderLinks("/", pkgroot, "/usr")
+    RemoveLoaders(pkgroot)
     seedUsrSkeleton(pkgUsr)
     seedPerlBase(guest, pkgUsr)
     seedDebconfBase(guest, pkgUsr)
@@ -126,29 +128,52 @@ fn toolsRoot(guest GuestFs) String {
     guest.at(guest.ToolsDir)
 }
 
-// Gives the package tree the folder links the image has, as sbin to bin,
-// so what dpkg installs under a linked folder lands where the overlay of
-// its target shows it. Files already in such a folder move to the target.
-fn MirrorUsrLinks(usr String, pkgUsr String) void {
-    const names = Names(usr)
+// Gives a folder of the package tree the merged-usr folder links of the
+// matching host folder: sbin to bin and lib64 to lib under /usr, bin to
+// usr/bin and the like at the root, so what dpkg installs under a linked
+// folder lands where the overlay of its target shows it. Only relative links
+// that stay inside the folder and lead to a directory under within (the
+// host's /usr) are mirrored. Files already in such a folder move to the
+// target.
+fn MirrorFolderLinks(host String, pkg String, within String) void {
+    const inside = linux.ResolvePath(within) else {
+        return
+    }
+    const names = Names(host)
     var index = 0
     while index < names.Len() {
         const name = names.At(index)
         index += 1
-        if !IsLink(usr + "/" + name) continue
-        const target = linux.ReadLink(usr + "/" + name) else {
+        const source = host + "/" + name
+        const target = mirroredTarget(source, inside) else {
             continue
         }
-        if text.Contains(target, "/") || target == "." || target == ".." continue
-        const path = pkgUsr + "/" + name
+        const path = pkg + "/" + name
         if IsLink(path) continue
         if IsDirectory(path) {
-            discard MakeTree(pkgUsr + "/" + target, 493)
-            CopyContentsOver(path, pkgUsr + "/" + target)
+            const destination = texts.CleanPath(pkg + "/" + target)
+            discard MakeTree(destination, 493)
+            CopyContentsOver(path, destination)
             discard fs.RemoveTree(path, 16777216, 128)
         }
         discard linux.SymbolicLink(target, path)
     }
+}
+
+fn mirroredTarget(source String, inside String) Result<String, String> {
+    if !IsLink(source) return .Err("not mirrored")
+    const target = linux.ReadLink(source) else {
+        return .Err("not mirrored")
+    }
+    if text.StartsWith(target, "/") return .Err("not mirrored")
+    const clean = texts.CleanPath(target)
+    if clean == "." || clean == ".." || text.StartsWith(clean, "../") return .Err("not mirrored")
+    const resolved = linux.ResolvePath(source) else {
+        return .Err("not mirrored")
+    }
+    if !text.StartsWith(resolved, inside + "/") return .Err("outside the folder")
+    if !IsDirectory(resolved) return .Err("not a folder")
+    .Ok(target)
 }
 
 fn seedUsrSkeleton(pkgUsr String) void {

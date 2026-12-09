@@ -106,13 +106,53 @@ test "the package tree mirrors the folder links of the image" {
     discard linux.SymbolicLink("bin", base + "/usr/sbin")
     discard MakeTree(base + "/pkg/sbin", 493)
     discard linux.WriteWhole(base + "/pkg/sbin/tool", bytes.FromText("x"))
-    MirrorUsrLinks(base + "/usr", base + "/pkg")
+    MirrorFolderLinks(base + "/usr", base + "/pkg", base + "/usr")
     const target = linux.ReadLink(base + "/pkg/sbin") else {
         panic("sbin is not a link")
     }
     expect(target == "bin")
     expect(Exists(base + "/pkg/bin/tool"))
-    MirrorUsrLinks(base + "/usr", base + "/pkg")
+    MirrorFolderLinks(base + "/usr", base + "/pkg", base + "/usr")
     expect(Exists(base + "/pkg/sbin/tool"))
     discard fs.RemoveTree(base, 4096, 32)
+}
+
+test "the package root mirrors the merged-usr links of the root only" {
+    const base = scratch("ush-core-mirror-root")
+    discard fs.RemoveTree(base, 4096, 32)
+    discard MakeTree(base + "/root/usr/bin", 493)
+    discard MakeTree(base + "/root/var/home", 493)
+    discard linux.SymbolicLink("usr/bin", base + "/root/bin")
+    discard linux.SymbolicLink("var/home", base + "/root/home")
+    discard MakeTree(base + "/pkg/bin", 493)
+    discard MakeTree(base + "/pkg/home", 493)
+    discard linux.WriteWhole(base + "/pkg/bin/fusermount", bytes.FromText("x"))
+    discard linux.WriteWhole(base + "/pkg/home/kept", bytes.FromText("x"))
+    MirrorFolderLinks(base + "/root", base + "/pkg", base + "/root/usr")
+    const target = linux.ReadLink(base + "/pkg/bin") else {
+        panic("bin is not a link")
+    }
+    const moved = Exists(base + "/pkg/usr/bin/fusermount")
+    const kept = IsDirectory(base + "/pkg/home") && !IsLink(base + "/pkg/home")
+    discard fs.RemoveTree(base, 4096, 32)
+    expect(target == "usr/bin")
+    expect(moved)
+    expect(kept)
+}
+
+test "loaders leave the package root and libraries stay" {
+    const base = scratch("ush-core-loaders")
+    discard fs.RemoveTree(base, 4096, 32)
+    discard MakeTree(base + "/usr/lib/x86_64-linux-gnu", 493)
+    discard linux.SymbolicLink(
+        "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        base + "/usr/lib/ld-linux-x86-64.so.2"
+    )
+    discard linux.WriteWhole(base + "/usr/lib/x86_64-linux-gnu/libfuse.so.2", bytes.FromText("x"))
+    RemoveLoaders(base)
+    const gone = !Exists(base + "/usr/lib/ld-linux-x86-64.so.2")
+    const kept = Exists(base + "/usr/lib/x86_64-linux-gnu/libfuse.so.2")
+    discard fs.RemoveTree(base, 4096, 32)
+    expect(gone)
+    expect(kept)
 }

@@ -135,7 +135,8 @@ struct PkgManager {
         const excluded = texts.Fields(
             "/usr/share/man/* /usr/share/doc/* /usr/lib/*/libc.so.6 /usr/lib/*/libc-*.so " +
             "/lib/*/libc.so.6 /usr/lib/*/ld-linux*.so* /lib/*/ld-linux*.so* " +
-            "/usr/lib/*/ld-*.so*"
+            "/usr/lib/*/ld-*.so* /lib/ld-linux* /lib64/ld-linux* /usr/lib/ld-linux* " +
+            "/usr/lib64/ld-linux*"
         )
         var index = 0
         while index < excluded.Len() {

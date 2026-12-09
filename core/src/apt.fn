@@ -313,6 +313,34 @@ fn CleanupCoreLibsFromPkgroot(prefix String) void {
         const leaf = texts.Slice(pattern, slash + 3, text.ByteLen(pattern))
         removeCoreMatches(prefix, base, leaf)
     }
+    RemoveLoaders(prefix)
+}
+
+// Drops any dynamic loader a package put at the top of a library folder of
+// the package root. Through the merged-usr links such a loader lands over the
+// host's own (/usr/lib/ld-linux-*), and Debian's is a link into a multiarch
+// folder the host may not have, which would leave every program in the guest
+// without a loader.
+fn RemoveLoaders(pkgroot String) void {
+    const folders = texts.Fields("usr/lib usr/lib64")
+    var index = 0
+    while index < folders.Len() {
+        const folder = pkgroot + "/" + folders.At(index)
+        index += 1
+        if IsLink(folder) || !IsDirectory(folder) continue
+        const names = Names(folder)
+        var at = 0
+        while at < names.Len() {
+            const name = names.At(at)
+            at += 1
+            if !text.StartsWith(name, "ld-linux") continue
+            const path = folder + "/" + name
+            match linux.RemovePath(path) {
+                Ok: LogInfo("fs: removed a dynamic loader from pkgroot", Fields("path\0" + path))
+                Err(error): {}
+            }
+        }
+    }
 }
 
 fn removeCoreMatches(prefix String, base String, leaf String) void {

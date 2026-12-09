@@ -840,6 +840,7 @@ func runGuestInit(cfg *config.Config, logLevel string) error {
 		XDGRuntimeDir:  xdgRuntime,
 		HomeDir:        homeDir,
 		ToolsDir:       os.Getenv("USH_TOOLS_DIR"),
+		UserToolsDir:   tools.UserToolsDir(),
 		ExtraBinds:     cfg.ExtraBindMounts,
 		TrustedDevDirs: loadTrustedDevDirs(storageDir),
 		DevProfile:     os.Getenv("USH_PROFILE") == "dev",

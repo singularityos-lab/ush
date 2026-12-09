@@ -61,6 +61,9 @@ type GuestFS struct {
 	// ToolsDir is the path of tools downloaded by EnsureApt
 	// (~/.local/share/ush/tools). Empty if using the system ones.
 	ToolsDir string
+	// UserToolsDir is the per-user tools tree, which holds what a read-only
+	// image tree lacks.
+	UserToolsDir string
 
 	// usrOverlaid is set by setupUsr when it mounts the per-subdir /usr overlays.
 	// setupBinBash then skips its own /bin overlay: /bin is a symlink to usr/bin, so
@@ -470,6 +473,7 @@ func (g *GuestFS) setupUsr() error {
 	g.seedDebconfBase(pkgUsr)
 	g.seedShadowTools(pkgUsr)
 	g.seedBash(pkgUsr)
+	g.seedShell(pkgUsr)
 	g.unshadowImageBinaries(pkgroot, pkgUsr)
 
 	// One DEDICATED, non-aliased fuse-overlayfs per top-level /usr subdir: lower=/usr/<X>,
@@ -547,6 +551,56 @@ func (g *GuestFS) seedBash(pkgUsr string) {
 	}
 }
 
+// seedShell gives the guest Debian's /bin/sh: the staged dash, reached as
+// /usr/bin/sh over the image's own shell, so maintainer scripts run under the
+// shell they were written for.
+func (g *GuestFS) seedShell(pkgUsr string) {
+	dashSrc := g.stagedProgram("dash")
+	if dashSrc == "" {
+		return
+	}
+	bin := filepath.Join(pkgUsr, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(bin, "dash")); err != nil {
+		data, err := os.ReadFile(dashSrc)
+		if err != nil {
+			return
+		}
+		if err := os.WriteFile(filepath.Join(bin, "dash"), data, 0o755); err != nil {
+			return
+		}
+	}
+	if target, err := os.Readlink(filepath.Join(bin, "sh")); err == nil && target == "dash" {
+		return
+	}
+	os.Remove(filepath.Join(bin, "sh"))
+	if err := os.Symlink("dash", filepath.Join(bin, "sh")); err == nil {
+		ushlog.Info("fs: seeded dash as the guest /bin/sh")
+	}
+}
+
+// stagedProgram finds a program in the tools tree the guest uses, then in the
+// per-user one, or gives an empty path. The per-user tree sits in the host home,
+// which the guest root hides, so the host path is tried as well.
+func (g *GuestFS) stagedProgram(name string) string {
+	for _, tree := range []string{g.ToolsDir, g.UserToolsDir} {
+		if tree == "" {
+			continue
+		}
+		for _, root := range []string{g.GuestRoot, "/"} {
+			for _, sub := range []string{"bin", "usr/bin"} {
+				p := filepath.Join(root, tree, sub, name)
+				if _, err := os.Stat(p); err == nil {
+					return p
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func (g *GuestFS) unshadowImageBinaries(pkgroot, pkgUsr string) {
 	for _, sub := range []string{"bin", "sbin"} {
 		if fi, err := os.Lstat(filepath.Join(pkgUsr, sub)); err == nil && fi.Mode()&os.ModeSymlink != 0 {
@@ -558,7 +612,7 @@ func (g *GuestFS) unshadowImageBinaries(pkgroot, pkgUsr string) {
 		}
 		for _, e := range entries {
 			name := e.Name()
-			if strings.HasPrefix(name, "perl") || strings.HasPrefix(name, "debconf") {
+			if strings.HasPrefix(name, "perl") || strings.HasPrefix(name, "debconf") || name == "sh" {
 				continue
 			}
 			if _, err := os.Lstat(filepath.Join("/usr", sub, name)); err != nil {
@@ -2165,7 +2219,7 @@ func (g *GuestFS) blockPackageManagers() error {
 		// name via PATH) + GNU tar for dpkg-deb's unpack.
 		stageBins = append(stageBins,
 			"dpkg-deb", "dpkg-split", "dpkg-query", "dpkg-trigger",
-			"dpkg-divert", "update-alternatives", "dpkg-maintscript-helper", "tar",
+			"dpkg-divert", "dpkg-statoverride", "dpkg-realpath", "update-alternatives", "dpkg-maintscript-helper", "tar",
 			"gpgv", "apt-key") // signature verification of the apt release files
 		for _, bin := range stageBins {
 			for _, dir := range searchPaths {

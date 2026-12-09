@@ -71,6 +71,9 @@ var requiredPackages = []pkgSpec{
 	// non-libc shared dep and is staged into the guest lib path like the apt libs.
 	{name: "bash", poolPath: "pool/main/b/bash"},
 	{name: "libtinfo6", poolPath: "pool/main/n/ncurses"},
+	// dash is the guest's /bin/sh. Maintainer scripts and confmodule are written
+	// for Debian's sh and must not depend on the host image's shell.
+	{name: "dash", poolPath: "pool/main/d/dash"},
 	// perl-base runs Debian debconf maintainer scripts. debconf's confmodule execs
 	// /usr/share/debconf/frontend (perl); the busybox base has no perl, so every
 	// package with a debconf postinst dies with exit 127. perl-base is Priority
@@ -174,6 +177,9 @@ func findBin(name string) string {
 func EnsureApt() error {
 	if AptGetPath() != "" && DpkgPath() != "" {
 		ushlog.Debug("tools: apt-get and dpkg found, skip bootstrap")
+		if err := completeUserTools(); err != nil {
+			ushlog.Warn("tools: cannot complete the tools tree", "err", err)
+		}
 		// Even if apt is on the system, check that method drivers exist
 		// in the tools dir (needed when running inside a namespace where
 		// /usr is RO and the methods path may need explicit configuration).
@@ -215,8 +221,74 @@ func bootstrapInto(toolsDir, debArch string) error {
 		return fmt.Errorf("tools: cannot reach Debian mirror (%s), check your internet connection: %w", debianMirror, err)
 	}
 
+	failed := fetchPackages(pkgIndex, toolsDir, requiredPackages)
+
+	// Ensure method drivers are available in the tools dir. The extracted apt
+	// package normally ships them, so this is usually a no-op; the symlink path
+	// only kicks in on a host that lacks them in the .deb.
+	ensureMethodsSymlinksIn(toolsDir)
+
+	// Verify against toolsDir directly, not the global search path: at build time
+	// SystemToolsDir does not yet exist, so AptGetPath would look in the wrong place.
+	haveApt := statBin(toolsDir, "apt-get")
+	haveDpkg := statBin(toolsDir, "dpkg")
+	if !haveApt || !haveDpkg {
+		missing := []string{}
+		if !haveApt {
+			missing = append(missing, "apt-get")
+		}
+		if !haveDpkg {
+			missing = append(missing, "dpkg")
+		}
+		if len(failed) > 0 {
+			return fmt.Errorf("tools: bootstrap failed (could not download: %s), check internet connection", strings.Join(failed, ", "))
+		}
+		return fmt.Errorf("tools: bootstrap completed but binaries not found: %s (looked in %s)", strings.Join(missing, ", "), toolsDir)
+	}
+	fmt.Fprintf(os.Stderr, "USH: apt/dpkg ready\n")
+	return nil
+}
+
+// completeUserTools downloads into the per-user tree the programs that neither
+// tree holds, so a tools tree from an older release, read-only image one
+// included, gains them without starting over.
+func completeUserTools() error {
+	dir := UserToolsDir()
+	var missing []pkgSpec
+	for _, name := range programPackages {
+		if statBin(ToolsDir(), name) || statBin(dir, name) {
+			continue
+		}
+		for _, pkg := range requiredPackages {
+			if pkg.name == name {
+				missing = append(missing, pkg)
+			}
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	pkgIndex, err := fetchPackageIndex(arch.Debian())
+	if err != nil {
+		return err
+	}
+	if failed := fetchPackages(pkgIndex, dir, missing); len(failed) > 0 {
+		return fmt.Errorf("could not download: %s", strings.Join(failed, ", "))
+	}
+	return nil
+}
+
+// programPackages are the required packages named after the program they ship.
+var programPackages = []string{"dash"}
+
+// fetchPackages extracts each package into toolsDir unless its program is
+// already there, and names the ones that could not be fetched.
+func fetchPackages(pkgIndex, toolsDir string, pkgs []pkgSpec) []string {
 	var failed []string
-	for _, pkg := range requiredPackages {
+	for _, pkg := range pkgs {
 		// Skip only if already extracted into the tools dir. Do NOT skip on a
 		// same-named system binary: the guest's BusyBox tar is not a substitute
 		// for GNU tar, and matching it here silently left tar un-bootstrapped.
@@ -244,31 +316,7 @@ func bootstrapInto(toolsDir, debArch string) error {
 			failed = append(failed, pkg.name)
 		}
 	}
-
-	// Ensure method drivers are available in the tools dir. The extracted apt
-	// package normally ships them, so this is usually a no-op; the symlink path
-	// only kicks in on a host that lacks them in the .deb.
-	ensureMethodsSymlinksIn(toolsDir)
-
-	// Verify against toolsDir directly, not the global search path: at build time
-	// SystemToolsDir does not yet exist, so AptGetPath would look in the wrong place.
-	haveApt := statBin(toolsDir, "apt-get")
-	haveDpkg := statBin(toolsDir, "dpkg")
-	if !haveApt || !haveDpkg {
-		missing := []string{}
-		if !haveApt {
-			missing = append(missing, "apt-get")
-		}
-		if !haveDpkg {
-			missing = append(missing, "dpkg")
-		}
-		if len(failed) > 0 {
-			return fmt.Errorf("tools: bootstrap failed (could not download: %s), check internet connection", strings.Join(failed, ", "))
-		}
-		return fmt.Errorf("tools: bootstrap completed but binaries not found: %s (looked in %s)", strings.Join(missing, ", "), toolsDir)
-	}
-	fmt.Fprintf(os.Stderr, "USH: apt/dpkg ready\n")
-	return nil
+	return failed
 }
 
 // statBin reports whether name exists under toolsDir/usr/bin or toolsDir/bin.

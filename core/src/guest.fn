@@ -32,6 +32,9 @@ fn RunInitStage(config Config, arguments String) i32 {
         Complain("ush: guest filesystem: " + failure + "\n")
         return 1
     }
+    if config.EnableNetNamespace && !profile.Developer && Variable("USH_LAN") != "1" {
+        ConfigureGuestNetwork()
+    }
     EnterStartDirectory(home, Variable("USH_START_CWD"))
     discard linux.SetEnvironment(StageVariable(), "shell")
     discard linux.SetEnvironment("USH_GUEST_INIT", format.U32(linux.Process()))

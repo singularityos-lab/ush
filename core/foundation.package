@@ -8,7 +8,7 @@ dependency compress ^0.1.0 registry foundation
 dependency crypto ^0.1.6 registry foundation
 dependency download ^0.1.1 registry foundation
 dependency flate ^0.1.1 registry foundation
-dependency linux ^0.2.16 registry foundation
+dependency linux ^0.2.19 registry foundation
 dependency tar ^0.1.0 registry foundation
 dependency texts ^0.1.13 registry foundation
 dependency xml ^0.1.0 registry foundation

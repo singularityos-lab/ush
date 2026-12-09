@@ -181,7 +181,7 @@ fn runParent(
         Ok: {}
         Err(reason): core.Complain(
             "ush: apt bootstrap failed, pkg install will not work: " +
-                reason + "\n"
+            reason + "\n"
         )
     }
     discard linux.SetEnvironment("USH_TOOLS_DIR", core.ToolsDir())
@@ -223,8 +223,17 @@ fn runParent(
     if name == "" {
         name = core.Variable("LOGNAME")
     }
+    const pasta = core.PastaPath()
+    const network = core.PlanNetwork(
+        config.EnableNetNamespace,
+        config.NetworkBackend,
+        profile.Developer,
+        core.LanShared(core.LoadPolicy(core.PolicyPath(config.StorageDir))),
+        pasta
+    )
+    announceNetwork(network, config, profile)
     const entry = core.Entry {
-        Flags = core.EntryFlags(config, profile, false)
+        Flags = core.EntryFlags(config, profile, network.Isolated)
         SubordinateUsers = core.LookupSubordinate("/etc/subuid", name, user)
         SubordinateGroups = core.LookupSubordinate("/etc/subgid", name, user)
         HostUser = user
@@ -266,6 +275,9 @@ fn runParent(
         return 1
     }
     core.SetSessionState(&session, "running")
+    if network.Isolated && !network.Builtin {
+        core.StartPasta(pasta, started.Process)
+    }
     const policy = core.LoadPolicy(core.PolicyPath(config.StorageDir))
     const waited = if listening >= 0 {
         core.SuperviseUntilExit(listening, notifySocket, core.SupervisorSettings {
@@ -369,3 +381,25 @@ fn runDeveloperAdmin(verb String, storageDir String) i32 {
     }
 }
 
+
+fn announceNetwork(network core.NetworkPlan, config core.Config, profile core.Profile) void {
+    if network.Lan {
+        core.LogInfo("ush: sharing the host network (perm lan)", texts.NewList())
+        discard linux.SetEnvironment("USH_LAN", "1")
+        return
+    }
+    discard linux.SetEnvironment("USH_LAN", "")
+    if network.Builtin {
+        core.LogInfo(
+            "ush: built-in networking (isolated netns, supervisor-serviced egress)",
+            texts.NewList()
+        )
+        return
+    }
+    if config.EnableNetNamespace && !profile.Developer && !network.Isolated {
+        core.LogWarn(
+            "ush: pasta not found, net namespace disabled (guest will use host network)",
+            texts.NewList()
+        )
+    }
+}

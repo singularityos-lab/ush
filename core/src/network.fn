@@ -1,0 +1,107 @@
+package ush.core
+
+import linux
+import std.format
+import std.fs
+import std.text
+import texts
+
+// How the guest reaches the network. Isolated gives it its own network
+// namespace; Builtin serves its connections from the supervisor instead of
+// pasta; Lan shares the host network because the user allowed the local
+// network.
+struct NetworkPlan {
+    Isolated bool
+    Builtin bool
+    Lan bool
+}
+
+// Decides the network of a session. The developer shell and an allowed local
+// network share the host network. The pasta backend needs pasta: without it
+// the guest falls back to the host network.
+fn PlanNetwork(
+    enabled bool,
+    backend String,
+    developer bool,
+    lan bool,
+    pasta String
+) NetworkPlan {
+    const shared = NetworkPlan { Isolated = false Builtin = false Lan = false }
+    if developer return shared
+    if lan return NetworkPlan { Isolated = false Builtin = false Lan = true }
+    if !enabled return shared
+    if backend == "builtin" return NetworkPlan { Isolated = true Builtin = true Lan = false }
+    if pasta == "" return shared
+    NetworkPlan { Isolated = true Builtin = false Lan = false }
+}
+
+// Returns the first pasta program found, or "".
+fn PastaPath() String {
+    const candidates = texts.Fields("/usr/bin/pasta /usr/sbin/pasta /bin/pasta")
+    var index = 0
+    while index < candidates.Len() {
+        const candidate = candidates.At(index)
+        index += 1
+        const present = match fs.Exists(candidate) {
+            Ok(found): found
+            Err(error): false
+        }
+        if present return text.Copy(candidate)
+    }
+    ""
+}
+
+// The pasta command line that bridges the network namespace of child to the
+// host. Ports the guest binds are forwarded to the host loopback, while the
+// guest keeps a loopback of its own and cannot reach host services.
+fn PastaArguments(child i32) texts.List {
+    var arguments = texts.Fields(
+        "pasta --foreground --config-net --dns 1.1.1.1 --dns 8.8.8.8 --ipv4-only -t auto -u auto"
+    )
+    arguments.Append(format.I32(child))
+    arguments
+}
+
+// Starts pasta from the host network namespace, pointed at the namespace of
+// child, after giving the child a moment to finish its setup. pasta runs
+// until the child's namespace goes away.
+fn StartPasta(pasta String, child i32) void {
+    linux.Pause(200)
+    var program = linux.NewProgram(pasta, ArgumentVector(PastaArguments(child)))
+    program.Environment = linux.Environment()
+    if Variable("USH_VERBOSE") == "" {
+        const quiet = linux.OpenFile("/dev/null", linux.WriteOnlyFlag(), 0) else error {
+            LogWarn("ush: pasta start failed", Fields("err\0" + linux.Describe(error)))
+            return
+        }
+        program.Error = quiet
+    }
+    const started = linux.Start(program)
+    if Variable("USH_VERBOSE") == "" {
+        linux.CloseDescriptor(program.Error)
+    }
+    match started {
+        Ok(process): {
+            LogInfo("ush: pasta network started", Fields("child_pid\0" + format.I32(child)))
+        }
+        Err(error): LogWarn("ush: pasta start failed", Fields("err\0" + linux.Describe(error)))
+    }
+}
+
+// Turns on loopback and every other interface in the guest's network
+// namespace, such as the tap device pasta created from the host side, which
+// exists but is down.
+fn ConfigureGuestNetwork() void {
+    discard linux.InterfaceUp("lo")
+    const names = Names("/sys/class/net")
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if name == "lo" continue
+        match linux.InterfaceUp(name) {
+            Ok: LogInfo("ush: network interface up", Fields("iface\0" + name))
+            Err(error): {}
+        }
+    }
+}

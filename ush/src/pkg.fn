@@ -7,17 +7,17 @@ import ush.core
 fn pkgUsage() void {
     core.Say(
         "pkg - USH package runtime\n\n" + "USAGE:\n" +
-            "  pkg install [--one-time] <package...>   install package(s)\n" +
-            "  pkg remove <package...>                 remove package(s) from layer\n" +
-            "  pkg fix [--broken]                      repair broken dpkg state / dependencies\n" +
-            "  pkg burn <package...>                   destroy package layer\n" +
-            "  pkg diff                                show delta from base system\n" +
-            "  pkg inspect <package>                   show files, scripts, units, side effects\n" +
-            "  pkg freeze                              promote ephemeral layer to persistent\n" +
-            "  pkg list                                list installed packages\n" +
-            "  pkg compat [<package>]                  check package compatibility with USH\n" +
-            "  pkg env [list|add|remove] [<name>]      install a development environment " +
-            "(android, ios) on demand\n"
+        "  pkg install [--one-time] <package...>   install package(s)\n" +
+        "  pkg remove <package...>                 remove package(s) from layer\n" +
+        "  pkg fix [--broken]                      repair broken dpkg state / dependencies\n" +
+        "  pkg burn <package...>                   destroy package layer\n" +
+        "  pkg diff                                show delta from base system\n" +
+        "  pkg inspect <package>                   show files, scripts, units, side effects\n" +
+        "  pkg freeze                              promote ephemeral layer to persistent\n" +
+        "  pkg list                                list installed packages\n" +
+        "  pkg compat [<package>]                  check package compatibility with USH\n" +
+        "  pkg env [list|add|remove] [<name>]      install a development environment " +
+        "(android, ios) on demand\n"
     )
 }
 

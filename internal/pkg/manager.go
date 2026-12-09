@@ -206,6 +206,10 @@ func (m *Manager) Install(ctx context.Context, stdout, stderr io.Writer, args []
 				"-o", "Dpkg::Options::=--path-exclude=/usr/lib/*/ld-linux*.so*",
 				"-o", "Dpkg::Options::=--path-exclude=/lib/*/ld-linux*.so*",
 				"-o", "Dpkg::Options::=--path-exclude=/usr/lib/*/ld-*.so*",
+				"-o", "Dpkg::Options::=--path-exclude=/lib/ld-linux*",
+				"-o", "Dpkg::Options::=--path-exclude=/lib64/ld-linux*",
+				"-o", "Dpkg::Options::=--path-exclude=/usr/lib/ld-linux*",
+				"-o", "Dpkg::Options::=--path-exclude=/usr/lib64/ld-linux*",
 				aptArgs[len(aptArgs)-2], aptArgs[len(aptArgs)-1],
 			)
 		}
@@ -1036,6 +1040,7 @@ func cleanupCoreLibsFromPkgroot(pkgPrefix string) {
 			}
 		}
 	}
+	fs.RemoveLoaders(pkgPrefix)
 }
 
 // ensureDevGlibcSymlinks points the dev pkgroot's multiarch core libs at the host

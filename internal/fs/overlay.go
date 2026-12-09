@@ -467,7 +467,9 @@ func (g *GuestFS) setupUsr() error {
 	// modules are exactly that. So debconf is treated as INFRASTRUCTURE (baked into the
 	// tools tree) and pre-seeded here alongside perl-base, present and visible before
 	// any package's maintainer script runs.
-	mirrorUsrLinks("/usr", pkgUsr)
+	mirrorFolderLinks("/usr", pkgUsr, "/usr")
+	mirrorFolderLinks("/", pkgroot, "/usr")
+	RemoveLoaders(pkgroot)
 	g.seedUsrSkeleton(pkgUsr)
 	g.seedPerlBase(pkgUsr)
 	g.seedDebconfBase(pkgUsr)
@@ -1028,12 +1030,39 @@ func fixResolvConf(path string) {
 // creates a genuinely new deep dir not listed here still lands invisible (the known
 // bound of this approach), but the files maintainer scripts read back in-session
 // almost always live under /usr/share/debconf, which is covered.
-// mirrorUsrLinks gives pkgUsr the top-level folder links of usr (sbin -> bin,
-// lib64 -> lib on a merged image). The per-subdir overlays only cover real
-// directories, so without the link everything dpkg installs under sbin stays
-// invisible. Files already in such a folder move to the link target.
-func mirrorUsrLinks(usr, pkgUsr string) {
-	entries, err := os.ReadDir(usr)
+// RemoveLoaders drops any dynamic loader a package put at the top of a
+// library folder of the pkgroot. Through the merged-usr links such a loader
+// lands over the host's own (/usr/lib/ld-linux-*), and Debian's is a link into
+// a multiarch folder the host may not have, which would leave every program in
+// the guest without a loader.
+func RemoveLoaders(pkgroot string) {
+	for _, folder := range []string{"usr/lib", "usr/lib64"} {
+		dir := filepath.Join(pkgroot, folder)
+		if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
+			continue
+		}
+		matches, _ := filepath.Glob(filepath.Join(dir, "ld-linux*"))
+		for _, p := range matches {
+			if err := os.Remove(p); err == nil {
+				ushlog.Info("fs: removed a dynamic loader from pkgroot", "path", p)
+			}
+		}
+	}
+}
+
+// mirrorFolderLinks gives a pkgroot folder the merged-usr folder links of the
+// matching host folder: sbin -> bin and lib64 -> lib under /usr, bin -> usr/bin
+// and the like at the root. The per-subdir overlays only cover real directories
+// under /usr, so without the link everything dpkg installs under such a folder
+// stays invisible. Only relative links that stay inside the folder and lead to a
+// directory under within (the host's /usr) are mirrored. Files already in such
+// a folder move to the link target.
+func mirrorFolderLinks(host, pkg, within string) {
+	entries, err := os.ReadDir(host)
+	if err != nil {
+		return
+	}
+	within, err = filepath.EvalSymlinks(within)
 	if err != nil {
 		return
 	}
@@ -1041,17 +1070,29 @@ func mirrorUsrLinks(usr, pkgUsr string) {
 		if e.Type()&os.ModeSymlink == 0 {
 			continue
 		}
-		target, err := os.Readlink(filepath.Join(usr, e.Name()))
-		if err != nil || strings.Contains(target, "/") || target == "." || target == ".." {
+		source := filepath.Join(host, e.Name())
+		target, err := os.Readlink(source)
+		if err != nil || filepath.IsAbs(target) {
 			continue
 		}
-		path := filepath.Join(pkgUsr, e.Name())
+		clean := filepath.Clean(target)
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(source)
+		if err != nil || !strings.HasPrefix(resolved, within+"/") {
+			continue
+		}
+		if fi, err := os.Stat(resolved); err != nil || !fi.IsDir() {
+			continue
+		}
+		path := filepath.Join(pkg, e.Name())
 		fi, err := os.Lstat(path)
 		if err == nil && fi.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
 		if err == nil && fi.IsDir() {
-			dst := filepath.Join(pkgUsr, target)
+			dst := filepath.Join(pkg, clean)
 			if err := os.MkdirAll(dst, 0o755); err != nil {
 				continue
 			}
@@ -1063,7 +1104,7 @@ func mirrorUsrLinks(usr, pkgUsr string) {
 			}
 		}
 		if err := os.Symlink(target, path); err != nil {
-			ushlog.Warn("fs: cannot mirror a /usr folder link into pkgroot", "path", path, "err", err)
+			ushlog.Warn("fs: cannot mirror a folder link into pkgroot", "path", path, "err", err)
 		}
 	}
 }

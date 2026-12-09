@@ -36,7 +36,7 @@ fn hasFlag(arguments texts.List, long String, short String) bool {
 }
 
 fn pkgCommands() texts.List {
-    texts.Fields("install i update remove rm fix burn diff inspect freeze list ls")
+    texts.Fields("install i update remove rm fix burn diff inspect freeze list ls env")
 }
 
 fn pkgCommand(manager core.PkgManager, command String, rest texts.List) Result<void, String> {
@@ -49,6 +49,7 @@ fn pkgCommand(manager core.PkgManager, command String, rest texts.List) Result<v
     if command == "diff" return manager.Diff()
     if command == "inspect" return manager.Inspect(rest.At(0))
     if command == "freeze" return manager.Freeze()
+    if command == "env" return core.RunEnvironment(manager, rest)
     manager.List()
 }
 

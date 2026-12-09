@@ -152,6 +152,7 @@ fn RunShellStage(command String, profile Profile) i32 {
         AddPackagePaths(manager.Prefix, profile.Developer)
         discard linux.SetEnvironment("USH_PKG_PREFIX", manager.Prefix)
     }
+    ApplyEnvironments()
     if !profile.Developer {
         const socket = Variable("USH_NOTIF_SOCK")
         if socket != "" {

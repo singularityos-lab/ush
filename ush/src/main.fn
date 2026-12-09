@@ -62,11 +62,12 @@ fn runTool(tool String, arguments texts.List) i32 {
     if tool == "restart" return core.RunRestart()
     if tool == "become-dsh" return core.RunBecomeDeveloper(arguments)
     if tool == "--bake-tools" return bakeTools(arguments)
+    if tool == "pkg" return RunPkg(arguments)
     RunBwrap(arguments)
 }
 
 fn noOpTool(invoked String) bool {
-    invoked == "ldconfig" || invoked == "shadowconfig"
+    core.IsNoOpTool(invoked)
 }
 
 fn guestTool(invoked String) String {
@@ -74,6 +75,7 @@ fn guestTool(invoked String) String {
     if invoked == "restart" return "restart"
     if invoked == "dsh" return "become-dsh"
     if invoked == "bwrap" return "bwrap"
+    if invoked == "pkg" return "pkg"
     ""
 }
 
@@ -196,6 +198,7 @@ fn runParent(
     if runtime == "" {
         runtime = "/run/user/" + format.U32(user)
     }
+    discard linux.SetEnvironment(core.ExecutableVariable(), self)
     discard linux.SetEnvironment("USH_CMD", command)
     discard linux.SetEnvironment("USH_SESSION_ID", session.Id)
     discard linux.SetEnvironment("USH_STORAGE_DIR", config.StorageDir)

@@ -1,0 +1,153 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.fs
+import std.text
+import texts
+
+test "maintainer scripts are sorted by what they do" {
+    expect(ClassifyScript("#!/bin/sh\necho done\n") == "SAFE")
+    expect(ClassifyScript("ldconfig\n") == "WARN")
+    expect(ClassifyScript("systemctl  enable foo.service\n") == "WARN")
+    expect(ClassifyScript("systemctl status foo\n") == "SAFE")
+    expect(ClassifyScript("chmod\t+s /usr/bin/x\n") == "BLOCK")
+    expect(ClassifyScript("chmod +x /usr/bin/x\n") == "SAFE")
+    expect(ClassifyScript("mknod /dev/x c 1 1\n") == "BLOCK")
+    expect(ClassifyScript("mknodx\n") == "SAFE")
+    expect(ClassifyScript("ldconfig\nmodprobe loop\n") == "BLOCK")
+    expect(ClassifyScript("gdbus call --session\n") == "WARN")
+    expect(RiskRank("BLOCK") > RiskRank("WARN") && RiskRank("WARN") > RiskRank("SAFE"))
+}
+
+test "core library globs match the loader and libc names" {
+    expect(globName("libc.so.6", "libc.so.6"))
+    expect(globName("libc-2.36.so", "libc-*.so"))
+    expect(!globName("libcrypt.so.1", "libc-*.so"))
+    expect(globName("ld-linux-x86-64.so.2", "ld-linux*.so*"))
+    expect(globName("ld-2.36.so", "ld-*.so*"))
+    expect(!globName("ldconfig", "ld-*.so*"))
+}
+
+test "apt lines are filtered and coloured" {
+    expect(dropped(""))
+    expect(dropped("pmstatus:dpkg-exec:0:Running"))
+    expect(dropped("status:x"))
+    const plain = shownLine("Get:1 http://deb.debian.org stable InRelease\r")
+    expect(plain == "Get:1 http://deb.debian.org stable InRelease")
+    const set = shownLine("Setting up hello (2.10)")
+    expect(text.Contains(set, "[0;32mSetting up hello"))
+    const failed = shownLine("E: Unable to locate package nope")
+    expect(text.Contains(failed, "[1;31mE: "))
+}
+
+test "the environment replaces a variable instead of repeating it" {
+    var entries = texts.NewList()
+    entries.Append("PATH=/bin")
+    entries.Append("HOME=/home/a")
+    const changed = withEntry(entries, "PATH", "/usr/bin")
+    expect(environmentText(changed) == "HOME=/home/a\0PATH=/usr/bin\0")
+}
+
+test "dpkg -L output becomes a file list and units are found" {
+    const files = DpkgFileList("/.\n/\n/usr\n/usr/lib/systemd/user/x.service\n\n/usr/bin/x\n")
+    expect(files.Len() == 4)
+    const units = UnitFiles(files)
+    expect(units.Len() == 1 && units.At(0) == "/usr/lib/systemd/user/x.service")
+    expect(StatusVersion("Package: x\nVersion: 1.2-3\nArchitecture: all\n") == "1.2-3")
+    expect(Indent("a\nb", "  ") == "  a\n  b")
+}
+
+test "inspect JSON leaves empty lists out" {
+    const shown = PackageInfoJSON(
+        "x",
+        "1",
+        texts.NewList(),
+        texts.Fields("postinst"),
+        texts.NewList(),
+        "WARN",
+        "2026-12-08T10:00:00+01:00"
+    )
+    expect(
+        shown ==
+        "{\"name\":\"x\",\"version\":\"1\",\"scripts\":[\"postinst\"],\"risk\":\"WARN\"," +
+        "\"inspect_at\":\"2026-12-08T10:00:00+01:00\"}"
+    )
+}
+
+test "the package root gets a dpkg database that provides usr-is-merged" {
+    const base = scratch("ush-core-admin")
+    discard fs.RemoveTree(base, 4096, 32)
+    const admin = EnsurePkgAdminDir(base) else why {
+        panic(why)
+    }
+    expect(admin == base + "/var/lib/dpkg")
+    expect(IsDirectory(admin + "/info") && IsDirectory(admin + "/triggers"))
+    const status = fs.ReadTextSync(admin + "/status", 65536) else {
+        panic("no status")
+    }
+    expect(text.Contains(status, "Provides: usr-is-merged"))
+    expect(Exists(admin + "/triggers/Unincorp"))
+    expect(Exists(admin + "/info/sinty-usr-is-merged.list"))
+    expect(Exists(base + "/etc/debconf.conf"))
+    expect(Exists(base + "/var/cache/debconf/passwords.dat"))
+    discard fs.RemoveTree(base, 4096, 32)
+}
+
+test "a C library dropped into the package root is removed" {
+    const base = scratch("ush-core-corelibs")
+    discard fs.RemoveTree(base, 4096, 32)
+    const folder = base + "/usr/lib/x86_64-linux-gnu"
+    discard MakeTree(folder, 493)
+    discard linux.WriteWhole(folder + "/libc.so.6", bytes.FromText("x"))
+    discard linux.WriteWhole(folder + "/ld-linux-x86-64.so.2", bytes.FromText("x"))
+    discard linux.WriteWhole(folder + "/libz.so.1", bytes.FromText("x"))
+    discard linux.SymbolicLink("/usr/lib/libc.so.6", folder + "/libc-2.36.so")
+    CleanupCoreLibsFromPkgroot(base)
+    expect(!Exists(folder + "/libc.so.6"))
+    expect(!Exists(folder + "/ld-linux-x86-64.so.2"))
+    expect(Exists(folder + "/libz.so.1"))
+    expect(Exists(folder + "/libc-2.36.so"))
+    discard fs.RemoveTree(base, 4096, 32)
+}
+
+test "a filtered run reports how the program ended" {
+    const yes = linux.FindProgram("true")
+    const no = linux.FindProgram("false")
+    if yes == "" || no == "" return
+    match RunFiltered(yes, "true", texts.NewList(), "") {
+        Ok: {}
+        Err(why): panic(why)
+    }
+    match RunFiltered(no, "false", texts.NewList(), "") {
+        Ok: panic("false succeeded")
+        Err(why): expect(why == "exit status 1")
+    }
+}
+
+test "package hooks are no-op names of ush" {
+    expect(IsNoOpTool("update-alternatives") && IsNoOpTool("ldconfig"))
+    expect(!IsNoOpTool("apt-get"))
+}
+
+fn dropped(line String) bool {
+    match FilterAptLine(line) {
+        Some(shown): false
+        None: true
+    }
+}
+
+fn shownLine(line String) String {
+    match FilterAptLine(line) {
+        Some(shown): shown
+        None: "<dropped>"
+    }
+}
+
+test "the executable the parent recorded wins over /proc/self/exe" {
+    discard linux.SetEnvironment(ExecutableVariable(), "/usr/bin/ush")
+    expect(HostExecutable() == "/usr/bin/ush")
+    expect(GuestToolsFolder(HostExecutable()) == "/usr/lib/ush/bin")
+    discard linux.SetEnvironment(ExecutableVariable(), "")
+    expect(HostExecutable() != "")
+}

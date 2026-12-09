@@ -7,7 +7,7 @@ package flate 0.1.1 sha256:f670de26aafe0de584df875ce61570b9b48595ad9c57fe83b0854
 package linux 0.2.18 sha256:9513889ccdc4406297351ebeedf0f487e7f0c2b607a054756ab7fcba2e242112 registry foundation
 package tar 0.1.0 sha256:c872ccf30ca9d97bfb3c3e2fddca6be032ced1812220767a8cc76edf8f419ff7 registry foundation
 package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
-package ush.core 0.2.0 sha256:9092b69437864b250d7c8e14df3b89fc3944d480f8dfbc02f3e8aa1147bc4b40 path ../core
+package ush.core 0.2.0 sha256:d72f06c64ab487b2313fb92e406b992db916867f5966ec1d3a15693fbbb2b8f7 path ../core
 edge download linux
 edge flate texts
 edge linux texts

@@ -207,9 +207,8 @@ fn GuestToolsFolder(executable String) String {
 }
 
 fn addGuestTools() void {
-    const executable = linux.ReadLink("/proc/self/exe") else {
-        return
-    }
+    const executable = HostExecutable()
+    if executable == "" return
     const folder = GuestToolsFolder(executable)
     if !IsDirectory(folder) return
     const current = Variable("PATH")
@@ -245,4 +244,20 @@ fn paint(code String, value String) String {
 
 fn escape() String {
     texts.FromCode(27)
+}
+
+fn ExecutableVariable() String {
+    "USH_EXE"
+}
+
+// The path ush was started from, as the parent saw it before entering the
+// guest. After the pivot /proc/self/exe names the file relative to the
+// mount that holds it, which need not be a path the guest can open.
+fn HostExecutable() String {
+    const recorded = Variable(ExecutableVariable())
+    if recorded != "" return recorded
+    match linux.ReadLink("/proc/self/exe") {
+        Ok(found): found
+        Err(error): ""
+    }
 }

@@ -1,0 +1,907 @@
+package ush.core
+
+import linux
+import std.format
+import std.fs
+import std.io
+import std.process
+import std.text
+import texts
+
+// Installs and removes Debian packages into the package root of a guest.
+struct PkgManager {
+    Layers LayerManager
+    Session String
+    Prefix String
+    Broker bool
+
+    fn allowed(self, category String, resource String, reason String) bool {
+        if !self.Broker return true
+        var request = NewBrokerRequest("RequestPermission")
+        request.Category = text.Copy(category)
+        request.Resource = text.Copy(resource)
+        request.Reason = text.Copy(reason)
+        request.Session = text.Copy(self.Session)
+        match CallBroker(request, PermissionMilliseconds()) {
+            Ok(response): {
+                LogDebug(
+                    "broker client: decision received",
+                    Fields(
+                        "category\0" + category + "\0resource\0" + resource + "\0decision\0" +
+                        response.Decision
+                    )
+                )
+                response.Decision != "deny"
+            }
+            Err(why): {
+                LogWarn("broker client: permission request failed", Fields("err\0" + why))
+                false
+            }
+        }
+    }
+
+    fn Install(self, arguments texts.List) Result<void, String> {
+        var oneTime = false
+        var packages = texts.NewList()
+        var index = 0
+        while index < arguments.Len() {
+            const argument = arguments.At(index)
+            index += 1
+            if argument == "--one-time" || argument == "-t" {
+                oneTime = true
+                continue
+            }
+            if text.EndsWith(argument, ".deb") {
+                packages.Append(absolutePath(argument))
+                continue
+            }
+            packages.Append(text.Copy(argument))
+        }
+        if packages.Len() == 0 {
+            Complain("pkg install: specify at least one package\n")
+            return .Err("no packages specified")
+        }
+        const joined = texts.Join(packages, " ")
+        var mode = "persistent"
+        if oneTime {
+            mode = "ephemeral (one-time)"
+        }
+        Say("pkg: installing " + mode + ": " + joined + "\n")
+        if !self.allowed("network", "apt", "install " + joined) {
+            Complain("pkg: network access denied by user\n")
+            return .Err("pkg install: permission denied")
+        }
+        if aptListsEmpty() {
+            Say("pkg: apt lists empty, running update...\n")
+            match self.update(true) {
+                Ok: {}
+                Err(why): Complain("pkg: update failed: " + why + "\n")
+            }
+        }
+        index = 0
+        while index < packages.Len() {
+            const name = packages.At(index)
+            index += 1
+            match self.checkMaintainerScripts(name) {
+                Ok: {}
+                Err(why): LogWarn(
+                    "pkg: maintainer script pre-analysis failed",
+                    Fields("pkg\0" + name + "\0err\0" + why)
+                )
+            }
+        }
+        var options = installOptions()
+        if self.Prefix != "" {
+            self.addInstallPrefix(&options)
+        }
+        options.Append("-y")
+        options.Append("install")
+        appendAll(&options, packages)
+        match self.runApt(options) {
+            Ok: {}
+            Err(why): {
+                return .Err("pkg install: " + why)
+            }
+        }
+        if self.Prefix != "" {
+            CleanupCoreLibsFromPkgroot(self.Prefix)
+            if Variable("USH_PROFILE") == "dev" {
+                EnsureDevGlibcSymlinks(self.Prefix)
+            }
+            BindPkgShareDirs(self.Prefix)
+        }
+        if !oneTime {
+            self.remember(packages)
+        }
+        Say("pkg: " + joined + " installed successfully\n")
+        .Ok
+    }
+
+    fn addInstallPrefix(self, &options texts.List) void {
+        const admin = match EnsurePkgAdminDir(self.Prefix) {
+            Ok(folder): folder
+            Err(why): {
+                LogWarn("pkg: unable to create pkgPrefix admindir", Fields("err\0" + why))
+                AdminDirOf(self.Prefix)
+            }
+        }
+        if !MakeTree(self.Prefix, 493) {
+            LogWarn("pkg: unable to create pkgPrefix", Fields("err\0cannot create " + self.Prefix))
+            return
+        }
+        options.Append("--reinstall")
+        appendAll(&options, PrefixAptOptions(self.Prefix, admin))
+        option(&options, "Dpkg::Options::=--force-not-root")
+        const excluded = texts.Fields(
+            "/usr/share/man/* /usr/share/doc/* /usr/lib/*/libc.so.6 /usr/lib/*/libc-*.so " +
+            "/lib/*/libc.so.6 /usr/lib/*/ld-linux*.so* /lib/*/ld-linux*.so* " +
+            "/usr/lib/*/ld-*.so*"
+        )
+        var index = 0
+        while index < excluded.Len() {
+            option(&options, "Dpkg::Options::=--path-exclude=" + excluded.At(index))
+            index += 1
+        }
+    }
+
+    fn remember(self, packages texts.List) void {
+        var index = 0
+        while index < packages.Len() {
+            const name = packages.At(index)
+            index += 1
+            match self.Layers.AddPackage(name) {
+                Ok: {}
+                Err(why): LogWarn(
+                    "pkg: unable to update manifest",
+                    Fields("pkg\0" + name + "\0err\0" + why)
+                )
+            }
+        }
+    }
+
+    fn Update(self) Result<void, String> {
+        self.update(false)
+    }
+
+    fn update(self, skipCheck bool) Result<void, String> {
+        if !skipCheck && !self.allowed("network", "apt", "update package lists") {
+            Complain("pkg: network access denied by user\n")
+            return .Err("pkg update: permission denied")
+        }
+        Say("pkg: updating package lists...\n")
+        var options = texts.NewList()
+        option(&options, "APT::Sandbox::User=root")
+        if self.Prefix != "" {
+            match EnsurePkgAdminDir(self.Prefix) {
+                Ok(admin): option(&options, "Dir::State::status=" + admin + "/status")
+                Err(why): {}
+            }
+        }
+        options.Append("update")
+        self.runApt(options)
+    }
+
+    fn Remove(self, packages texts.List) Result<void, String> {
+        if packages.Len() == 0 {
+            Complain("pkg remove: specify at least one package\n")
+            return .Err("no packages")
+        }
+        Say("pkg: removing: " + texts.Join(packages, " ") + "\n")
+        var options = texts.NewList()
+        option(&options, "APT::Sandbox::User=root")
+        self.addPrefix(&options)
+        options.Append("-y")
+        options.Append("remove")
+        appendAll(&options, packages)
+        match self.runApt(options) {
+            Ok: {}
+            Err(why): {
+                return .Err("pkg remove: " + why)
+            }
+        }
+        var index = 0
+        while index < packages.Len() {
+            discard self.Layers.RemovePackage(packages.At(index))
+            index += 1
+        }
+        .Ok
+    }
+
+    fn addPrefix(self, &options texts.List) void {
+        if self.Prefix == "" return
+        match EnsurePkgAdminDir(self.Prefix) {
+            Ok(admin): appendAll(&options, PrefixAptOptions(self.Prefix, admin))
+            Err(why): LogWarn("pkg: unable to create pkgPrefix admindir", Fields("err\0" + why))
+        }
+    }
+
+    fn Fix(self) Result<void, String> {
+        Say("pkg: fixing broken dpkg state...\n")
+        var options = hookFreeOptions()
+        if self.Prefix != "" {
+            match EnsurePkgAdminDir(self.Prefix) {
+                Ok(admin): {
+                    var prefixed = PrefixAptOptions("/", admin)
+                    appendAll(&options, prefixed)
+                }
+                Err(why): LogWarn(
+                    "pkg: unable to create pkgPrefix admindir",
+                    Fields("err\0" + why)
+                )
+            }
+        }
+        options.Append("-y")
+        options.Append("-f")
+        options.Append("install")
+        match self.runApt(options) {
+            Ok: {}
+            Err(why): {
+                LogWarn(
+                    "pkg fix: apt-get -f install failed, trying dpkg --configure -a directly",
+                    Fields("err\0" + why)
+                )
+                return self.fixDirectDpkg()
+            }
+        }
+        Say("pkg: dpkg state repaired\n")
+        .Ok
+    }
+
+    fn fixDirectDpkg(self) Result<void, String> {
+        var arguments = texts.Fields("--configure -a")
+        if self.Prefix != "" {
+            match EnsurePkgAdminDir(self.Prefix) {
+                Ok(admin): {
+                    arguments.Append("--instdir=/")
+                    arguments.Append("--admindir=" + admin)
+                    appendAll(
+                        &arguments,
+                        texts.Fields("--force-script-chrootless --no-triggers --force-depends")
+                    )
+                }
+                Err(why): {}
+            }
+        }
+        const program = FindAptBin("dpkg")
+        if !text.Contains(program, "/") return .Err("dpkg not found")
+        var hooks = ""
+        if self.Prefix != "" {
+            match createPackageHooks() {
+                Ok(folder): {
+                    hooks = folder
+                }
+                Err(why): {
+                    return .Err(why)
+                }
+            }
+        }
+        var path = standardPath() + ":" + Variable("PATH")
+        if self.Prefix != "" {
+            path = self.Prefix + "/usr/sbin:" + self.Prefix + "/usr/bin:" + path
+        }
+        if hooks != "" {
+            path = hooks + ":" + path
+        }
+        var entries = self.baseEnvironment(path, false)
+        const shim = PreloadShim() else why {
+            removeHooks(hooks)
+            return .Err(why)
+        }
+        entries = withEntry(entries, "LD_PRELOAD", shim)
+        const tools = Variable("USH_TOOLS_DIR")
+        if tools != "" && text.StartsWith(program, tools) {
+            var libraries = tools + "/usr/lib/" + Triplet() + ":" + tools + "/usr/lib"
+            const existing = Variable("LD_LIBRARY_PATH")
+            if existing != "" {
+                libraries = libraries + ":" + existing
+            }
+            entries = withEntry(entries, "LD_LIBRARY_PATH", libraries)
+        }
+        const ran = RunFiltered(program, "dpkg", arguments, environmentText(entries))
+        removeHooks(hooks)
+        match ran {
+            Ok: {}
+            Err(why): {
+                return .Err("pkg fix: " + why)
+            }
+        }
+        Say("pkg: dpkg state repaired\n")
+        .Ok
+    }
+
+    fn FixBroken(self) Result<void, String> {
+        Say("pkg: resolving broken dependencies...\n")
+        var options = texts.NewList()
+        option(&options, "APT::Install-Recommends=false")
+        option(&options, "Dpkg::Options::=--force-confold")
+        appendAll(&options, hookFreeOptions())
+        self.addPrefix(&options)
+        options.Append("-y")
+        options.Append("-f")
+        options.Append("install")
+        match self.runApt(options) {
+            Ok: {}
+            Err(why): {
+                return .Err("pkg fix: " + why)
+            }
+        }
+        Say("pkg: broken dependencies resolved\n")
+        .Ok
+    }
+
+    // The folder installed files land in: the package root when there is
+    // one, otherwise the persistent layer.
+    fn installRoot(self) String {
+        if self.Prefix != "" return text.Copy(self.Prefix)
+        self.Layers.PersistentUpper()
+    }
+
+    fn Burn(self, packages texts.List) Result<void, String> {
+        if packages.Len() == 0 {
+            Complain("pkg burn: specify at least one package\n")
+            return .Err("no packages")
+        }
+        const root = self.installRoot()
+        var index = 0
+        while index < packages.Len() {
+            const name = packages.At(index)
+            index += 1
+            Say("pkg: burn " + name + "...\n")
+            const files = self.listFiles(name) else why {
+                Complain("pkg burn: unable to get files for " + name + ": " + why + "\n")
+                continue
+            }
+            var burned u64 = 0
+            var at = 0
+            while at < files.Len() {
+                const path = root + files.At(at)
+                at += 1
+                if IsDirectory(path) && !IsLink(path) continue
+                match linux.RemovePath(path) {
+                    Ok: {
+                        burned += 1
+                    }
+                    Err(error): {}
+                }
+            }
+            Say("pkg: burn " + name + ": removed " + format.U64(burned) + " files from layer\n")
+            discard self.Layers.RemovePackage(name)
+        }
+        .Ok
+    }
+
+    fn Diff(self) Result<void, String> {
+        const files = self.Layers.Diff()
+        if files.Len() == 0 {
+            Say("pkg diff: no changes from base system\n")
+            return .Ok
+        }
+        Say("pkg diff: " + format.I32(files.Len()) + " files modified/added in layer:\n")
+        var index = 0
+        while index < files.Len() {
+            Say("  + " + files.At(index) + "\n")
+            index += 1
+        }
+        .Ok
+    }
+
+    fn adminDir(self) String {
+        if self.Prefix != "" return AdminDirOf(self.Prefix)
+        "/var/lib/dpkg"
+    }
+
+    fn dpkgQuery(self, arguments texts.List) Result<String, String> {
+        var vector = texts.NewList()
+        vector.Append("dpkg-query")
+        vector.Append("--admindir=" + self.adminDir())
+        appendAll(&vector, arguments)
+        var tool = linux.NewTool(FindAptBin("dpkg-query"), ArgumentVector(vector))
+        tool.Split = true
+        tool.Limit = 16777216
+        tool.Environment = environmentText(self.toolsEnvironment())
+        const end = linux.RunTool(tool) else error {
+            return .Err(linux.Describe(error))
+        }
+        if !end.Succeeded() return .Err(end.Text())
+        .Ok(text.Copy(end.Output))
+    }
+
+    fn toolsEnvironment(self) texts.List {
+        var entries = cleanAptEnvironment()
+        const tools = Variable("USH_TOOLS_DIR")
+        if tools == "" return entries
+        const guest = ExecDir() + "/lib"
+        var libraries = guest + ":" + guest + "/" + Triplet() + ":" + tools + "/usr/lib/" +
+            Triplet() + ":" + tools + "/usr/lib"
+        const existing = Variable("LD_LIBRARY_PATH")
+        if existing != "" {
+            libraries = libraries + ":" + existing
+        }
+        entries = withEntry(entries, "LD_LIBRARY_PATH", libraries)
+        withEntry(entries, "DPKG_DATADIR", ExecDir() + "/share/dpkg")
+    }
+
+    fn listFiles(self, name String) Result<texts.List, String> {
+        var arguments = texts.NewList()
+        arguments.Append("-L")
+        arguments.Append(text.Copy(name))
+        const output = self.dpkgQuery(arguments) else why {
+            return .Err(why)
+        }
+        .Ok(DpkgFileList(output))
+    }
+
+    fn Inspect(self, name String) Result<void, String> {
+        Say("=== pkg inspect: " + name + " ===\n\n")
+        var status = texts.NewList()
+        status.Append("-s")
+        status.Append(text.Copy(name))
+        match self.dpkgQuery(status) {
+            Ok(output): Say("dpkg status:\n" + Indent(output, "  ") + "\n")
+            Err(why): Say("dpkg status: not installed\n")
+        }
+        const files = match self.listFiles(name) {
+            Ok(found): found
+            Err(why): texts.NewList()
+        }
+        if files.Len() > 0 {
+            Say("\nInstalled files (" + format.I32(files.Len()) + "):\n")
+            var index = 0
+            while index < files.Len() {
+                Say("  " + files.At(index) + "\n")
+                index += 1
+            }
+        }
+        self.showScripts(name)
+        const units = UnitFiles(files)
+        if units.Len() > 0 {
+            Say("\nUnit systemd:\n")
+            var index = 0
+            while index < units.Len() {
+                Say("  " + units.At(index) + "\n")
+                index += 1
+            }
+        }
+        .Ok
+    }
+
+    fn showScripts(self, name String) void {
+        const scripts = texts.Fields("preinst postinst prerm postrm config")
+        var shown = false
+        var index = 0
+        while index < scripts.Len() {
+            const script = scripts.At(index)
+            index += 1
+            const path = self.adminDir() + "/info/" + name + "." + script
+            if !Reachable(path) continue
+            if !shown {
+                Say("\nMaintainer scripts:\n")
+                shown = true
+            }
+            Say("  [" + classifyFile(path) + "] " + script + "\n")
+        }
+    }
+
+    // Reports a package as JSON: version, files, maintainer scripts, units
+    // and the highest risk among its scripts.
+    fn InspectJSON(self, name String) String {
+        var version = ""
+        var status = texts.NewList()
+        status.Append("-s")
+        status.Append(text.Copy(name))
+        match self.dpkgQuery(status) {
+            Ok(output): {
+                version = StatusVersion(output)
+            }
+            Err(why): {}
+        }
+        const files = match self.listFiles(name) {
+            Ok(found): found
+            Err(why): texts.NewList()
+        }
+        var scripts = texts.NewList()
+        var risk = RiskSafe()
+        const names = texts.Fields("preinst postinst prerm postrm")
+        var index = 0
+        while index < names.Len() {
+            const script = names.At(index)
+            index += 1
+            const path = self.adminDir() + "/info/" + name + "." + script
+            if !Reachable(path) continue
+            scripts.Append(text.Copy(script))
+            const found = classifyFile(path)
+            if RiskRank(found) > RiskRank(risk) {
+                risk = found
+            }
+        }
+        PackageInfoJSON(name, version, files, scripts, UnitFiles(files), risk, RFC3339Now())
+    }
+
+    fn Freeze(self) Result<void, String> {
+        if self.Session == "" return .Err("pkg freeze: no active ephemeral session")
+        self.Layers.FreezeEphemeral(self.Session)
+        Say("pkg: ephemeral layer promoted to persistent\n")
+        .Ok
+    }
+
+    fn List(self) Result<void, String> {
+        const packages = self.Layers.ListPackages() else why {
+            return .Err(why)
+        }
+        if packages.Len() == 0 {
+            Say("pkg: no packages installed in layer\n")
+            return .Ok
+        }
+        Say("Packages installed in layer (" + format.I32(packages.Len()) + "):\n")
+        var index = 0
+        while index < packages.Len() {
+            Say("  " + packages.At(index) + "\n")
+            index += 1
+        }
+        .Ok
+    }
+
+    fn checkMaintainerScripts(self, name String) Result<void, String> {
+        var base = Variable("TMPDIR")
+        if base == "" {
+            base = "/tmp"
+        }
+        const folder = base + "/ush-pkg-inspect-" + format.U32(linux.Process())
+        discard fs.RemoveTree(folder, 4096, 16)
+        if !MakeTree(folder, 448) return .Err("mkdir " + folder + ": cannot create")
+        const checked = self.inspectDownload(folder, name)
+        discard fs.RemoveTree(folder, 4096, 16)
+        checked
+    }
+
+    fn inspectDownload(self, folder String, name String) Result<void, String> {
+        var vector = texts.NewList()
+        vector.Append("apt-get")
+        appendAll(&vector, AptSecurityFlags())
+        vector.Append("download")
+        vector.Append(text.Copy(name))
+        var tool = linux.NewTool("apt-get", ArgumentVector(vector))
+        tool.Split = true
+        tool.Environment = environmentText(cleanAptEnvironment())
+        const end = linux.RunTool(tool) else error {
+            LogDebug(
+                "pkg: download pre-check failed",
+                Fields("pkg\0" + name + "\0err\0" + linux.Describe(error) + "\0out\0")
+            )
+            return .Ok
+        }
+        if !end.Succeeded() {
+            LogDebug(
+                "pkg: download pre-check failed",
+                Fields("pkg\0" + name + "\0err\0" + end.Text() + "\0out\0" + end.Output)
+            )
+            return .Ok
+        }
+        const archive = firstDebIn(".")
+        if archive == "" return .Ok
+        var control = texts.NewList()
+        control.Append("dpkg-deb")
+        control.Append("--control")
+        control.Append(text.Copy(archive))
+        control.Append(folder + "/control")
+        discard linux.RunTool(linux.NewTool("dpkg-deb", ArgumentVector(control)))
+        discard linux.RemovePath(archive)
+        reportScripts(folder + "/control", name)
+        .Ok
+    }
+
+    fn baseEnvironment(self, path String, quiet bool) texts.List {
+        var entries = cleanAptEnvironment()
+        entries = withEntry(entries, "DEBIAN_FRONTEND", "noninteractive")
+        entries = withEntry(entries, "DEBCONF_NONINTERACTIVE_SEEN", "true")
+        if quiet {
+            entries = withEntry(entries, "APT_LISTCHANGES_FRONTEND", "none")
+            entries = withEntry(entries, "APT_LISTBUGS_FRONTEND", "none")
+        }
+        entries = withEntry(entries, "DPKG_ROOT", "")
+        entries = withEntry(entries, "PATH", path)
+        entries = withEntry(entries, "USH_PRELOAD_IDENTITY", "root")
+        entries = withEntry(entries, "USH_FAKE_ROOT", "1")
+        if self.Prefix != "" {
+            entries = withEntry(entries, "USH_PKG_PREFIX", self.Prefix)
+        }
+        entries
+    }
+
+    fn runApt(self, arguments texts.List) Result<void, String> {
+        var options = AptSecurityFlags()
+        appendAll(&options, arguments)
+        LogDebug("pkg: apt-get", Fields("args\0" + texts.Join(options, " ")))
+        const program = FindAptBin("apt-get")
+        if !text.Contains(program, "/") {
+            return .Err(
+                "apt-get not found; USH downloads it automatically on first run, " +
+                "restart with internet access to complete setup"
+            )
+        }
+        var hooks = ""
+        if self.Prefix != "" {
+            match createPackageHooks() {
+                Ok(folder): {
+                    hooks = folder
+                }
+                Err(why): {
+                    return .Err(why)
+                }
+            }
+        }
+        const ran = self.runAptWith(program, options, hooks)
+        removeHooks(hooks)
+        ran
+    }
+
+    fn runAptWith(self, program String, options texts.List, hooks String) Result<void, String> {
+        var path = standardPath() + ":" + Variable("PATH")
+        if self.Prefix != "" {
+            path = self.Prefix + "/usr/sbin:" + self.Prefix + "/usr/bin:" + path
+        }
+        if hooks != "" {
+            path = hooks + ":" + path
+        }
+        var entries = self.baseEnvironment(path, true)
+        const shim = PreloadShim() else why {
+            return .Err(why)
+        }
+        entries = withEntry(entries, "LD_PRELOAD", shim)
+        const bootstrapped = AptBootstrapped(program)
+        var final = texts.NewList()
+        if bootstrapped {
+            entries = self.bootstrapEnvironment(entries)
+            appendAll(&final, self.bootstrapOptions(hooks))
+        }
+        appendAll(&final, options)
+        var arguments = texts.NewList()
+        option(&arguments, "Dpkg::Use-Pty=0")
+        appendAll(&arguments, final)
+        var bootText = "false"
+        if bootstrapped {
+            bootText = "true"
+        }
+        LogDebug(
+            "pkg: apt-get final",
+            Fields("bootstrapped\0" + bootText + "\0args\0" + texts.Join(arguments, " "))
+        )
+        RunFiltered(program, "apt-get", arguments, environmentText(entries))
+    }
+
+    fn rawPackageBins(self) String {
+        if self.Prefix == "" return ""
+        self.Prefix + "/usr/sbin:" + self.Prefix + "/usr/bin:"
+    }
+
+    fn bootstrapEnvironment(self, given texts.List) texts.List {
+        const tools = Variable("USH_TOOLS_DIR")
+        const guest = ExecDir() + "/lib"
+        var libraries = guest + ":" + guest + "/" + Triplet() + ":" + tools + "/usr/lib/" +
+            Triplet() + ":" + tools + "/usr/lib"
+        const existing = Variable("LD_LIBRARY_PATH")
+        if existing != "" {
+            libraries = libraries + ":" + existing
+        }
+        var entries = withEntry(given, "LD_LIBRARY_PATH", libraries)
+        entries = withEntry(entries, "DPKG_DATADIR", ExecDir() + "/share/dpkg")
+        withEntry(entries, "PATH", self.rawPackageBins() + ExecDir() + ":" + Variable("PATH"))
+    }
+
+    fn bootstrapOptions(self, hooks String) texts.List {
+        const exec = ExecDir()
+        var dpkgPath = self.rawPackageBins() + exec + ":/usr/sbin:/usr/bin:/sbin:/bin"
+        if hooks != "" {
+            dpkgPath = hooks + ":" + dpkgPath
+        }
+        var list = texts.NewList()
+        if Reachable(exec + "/apt-methods/http") {
+            option(&list, "Dir::Bin::methods=" + exec + "/apt-methods")
+        }
+        option(&list, "APT::Architecture=" + DebianArchitecture())
+        option(&list, "Dir::Bin::apt-key=" + exec + "/apt-key")
+        option(&list, "APT::Key::gpgvcommand=" + exec + "/gpgv")
+        const tables = exec + "/share/dpkg"
+        option(&list, "Dir::dpkg::cputable=" + tables + "/cputable")
+        option(&list, "Dir::dpkg::tupletable=" + tables + "/tupletable")
+        option(&list, "Dir::dpkg::triplettable=" + tables + "/tupletable")
+        const state = AptStateDir()
+        const folders = texts.Fields("lists/partial archives/partial log cache")
+        var index = 0
+        while index < folders.Len() {
+            discard MakeTree(state + "/" + folders.At(index), 493)
+            index += 1
+        }
+        moveAsideUnwritable(state + "/log", texts.Fields("term.log history.log eipp.log.xz"))
+        option(&list, "Dir::State=" + state)
+        option(&list, "Dir::State::lists=" + state + "/lists")
+        option(&list, "Dir::Cache=" + state + "/cache")
+        option(&list, "Dir::Cache::archives=" + state + "/archives")
+        option(&list, "Dir::Log=" + state + "/log")
+        if Reachable(exec + "/dpkg") {
+            option(&list, "Dir::Bin::dpkg=" + exec + "/dpkg")
+        }
+        if Reachable(exec + "/dpkg-deb") {
+            option(&list, "Dir::Bin::dpkg-deb=" + exec + "/dpkg-deb")
+        }
+        option(&list, "Dpkg::Path=" + dpkgPath)
+        list
+    }
+}
+
+fn NewPkgManager(storage String, session String) PkgManager {
+    const layers = NewLayerManager(storage)
+    var prefix = layers.PkgRootDir()
+    if prefix != "" && !text.StartsWith(prefix, "/") {
+        prefix = "/" + prefix
+    }
+    if prefix != "" {
+        CleanupCoreLibsFromPkgroot(prefix)
+        if Variable("USH_PROFILE") == "dev" {
+            EnsureDevGlibcSymlinks(prefix)
+        }
+    }
+    const broker = BrokerAvailable()
+    if broker {
+        LogInfo("pkg: broker connected, network access will require user approval", texts.NewList())
+    }
+    PkgManager {
+        Layers = layers
+        Session = text.Copy(session)
+        Prefix = prefix
+        Broker = broker
+    }
+}
+
+fn Say(message String) void {
+    discard io.WriteStdoutText(message)
+}
+
+fn installOptions() texts.List {
+    var options = texts.NewList()
+    option(&options, "APT::Install-Recommends=false")
+    option(&options, "Dpkg::Options::=--force-confold")
+    appendAll(&options, hookFreeOptions())
+    options
+}
+
+fn hookFreeOptions() texts.List {
+    var options = texts.NewList()
+    option(&options, "APT::Sandbox::User=root")
+    option(&options, "DPkg::Pre-Invoke=")
+    option(&options, "DPkg::Post-Invoke=")
+    option(&options, "APT::Update::Pre-Invoke=")
+    option(&options, "APT::Update::Post-Invoke=")
+    option(&options, "APT::Status-Fd=0")
+    option(&options, "APT::Color=1")
+    options
+}
+
+fn removeHooks(folder String) void {
+    if folder == "" return
+    discard fs.RemoveTree(folder, 64, 2)
+}
+
+fn absolutePath(path String) String {
+    if text.StartsWith(path, "/") return texts.CleanPath(path)
+    const here = process.WorkingDirectory() else {
+        return text.Copy(path)
+    }
+    texts.CleanPath(here + "/" + path)
+}
+
+fn aptListsEmpty() bool {
+    const folder = AptListsDir()
+    const names = Names(folder)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if text.EndsWith(name, "_Packages") && !IsDirectory(folder + "/" + name) return false
+    }
+    true
+}
+
+fn firstDebIn(folder String) String {
+    const names = Names(folder)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if text.EndsWith(name, ".deb") return text.Copy(name)
+    }
+    ""
+}
+
+fn reportScripts(control String, name String) void {
+    const scripts = texts.Fields("preinst postinst prerm postrm")
+    var index = 0
+    while index < scripts.Len() {
+        const script = scripts.At(index)
+        index += 1
+        const content = fs.ReadTextSync(control + "/" + script, 16777216) else {
+            continue
+        }
+        const risk = ClassifyScript(content)
+        LogInfo(
+            "pkg: maintainer script",
+            Fields(
+                "package\0" + name + "\0script\0" + script + "\0risk\0" + risk +
+                "\0size_bytes\0" + format.U64(text.ByteLen(content))
+            )
+        )
+        if risk == RiskWarn() {
+            Say("pkg: " + name + "." + script + " requires attention (WARN)\n")
+            Say("   Some sensitive operations detected. Continuing...\n")
+        }
+        if risk == RiskBlock() {
+            Complain("pkg:  " + name + "." + script + " contains high-risk operations (BLOCK)\n")
+            Complain("   Operations detected: setuid, capabilities, module loading.\n")
+            Complain("   The broker will request user authorization.\n")
+        }
+    }
+}
+
+fn classifyFile(path String) String {
+    const content = fs.ReadTextSync(path, 16777216) else {
+        return RiskSafe()
+    }
+    ClassifyScript(content)
+}
+
+// The paths `dpkg -L` lists, without blank lines and the root.
+fn DpkgFileList(output String) texts.List {
+    const lines = texts.Lines(output)
+    var files = texts.NewList()
+    var index = 0
+    while index < lines.Len() {
+        const line = texts.TrimSpace(lines.At(index))
+        index += 1
+        if line == "" || line == "/" continue
+        files.Append($line)
+    }
+    files
+}
+
+fn UnitFiles(files texts.List) texts.List {
+    var units = texts.NewList()
+    var index = 0
+    while index < files.Len() {
+        const file = files.At(index)
+        index += 1
+        if text.EndsWith(file, ".service") || text.EndsWith(file, ".socket") ||
+            text.EndsWith(file, ".timer") {
+            units.Append(text.Copy(file))
+        }
+    }
+    units
+}
+
+fn Indent(value String, prefix String) String {
+    const lines = texts.Split(value, 10)
+    var shifted = texts.NewList()
+    var index = 0
+    while index < lines.Len() {
+        shifted.Append(prefix + lines.At(index))
+        index += 1
+    }
+    texts.Join(shifted, "\n")
+}
+
+fn StatusVersion(status String) String {
+    const lines = texts.Split(status, 10)
+    var version = ""
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if text.StartsWith(line, "Version: ") {
+            version = texts.Slice(line, 9, text.ByteLen(line))
+        }
+    }
+    version
+}
+
+fn standardPath() String {
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+}

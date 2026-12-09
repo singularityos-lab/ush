@@ -44,7 +44,7 @@ fn FindAptBin(name String) String {
 fn AptBootstrapped(program String) bool {
     const tools = Variable("USH_TOOLS_DIR")
     if tools == "" return false
-    text.StartsWith(program, tools) || program == ExecDir() + "/apt-get"
+    text.StartsWith(program, tools) || text.StartsWith(program, ExecDir() + "/")
 }
 
 // The folder apt keeps its package lists in for this session.

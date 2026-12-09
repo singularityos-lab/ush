@@ -1,0 +1,167 @@
+package ush.core
+
+import linux
+import std.format
+import std.fs
+import std.text
+import texts
+
+fn refreshLowerDir() String {
+    "/run/ush/usr-lower"
+}
+
+fn refreshStageDir() String {
+    "/run/ush/usr-fresh"
+}
+
+// One line of /proc/self/mountinfo: the mount, its parent, where it is
+// mounted and its filesystem type.
+struct MountLine {
+    Valid bool
+    Id u64
+    Parent u64
+    Point String
+    Kind String
+}
+
+// Replaces every fuse-overlayfs mounted on a /usr/<X> of the running guest
+// with a new instance over the same pkgroot upper. dpkg writes raw into the
+// upper, behind the overlay, and fuse-overlayfs keeps serving the directory
+// listings it loaded before: a new instance sees what dpkg unpacked. Mounts on
+// top of the old instance, such as a bind on /usr/bin/bwrap, are moved onto
+// the new one before the old one is detached.
+fn RefreshUsrOverlays(pkgroot String) Result<void, String> {
+    const content = fs.ReadTextSync("/proc/self/mountinfo", 16777216) else {
+        return .Err("cannot read /proc/self/mountinfo")
+    }
+    const lines = texts.Lines(content)
+    const bound = bindUsrLower(lines)
+    if bound != "" return .Err(bound)
+    var refreshed = 0
+    var index = 0
+    while index < lines.Len() {
+        const entry = ParseMountLine(lines.At(index))
+        index += 1
+        if !entry.Valid || entry.Kind != "fuse.fuse-overlayfs" continue
+        if !directUsrChild(entry.Point) continue
+        const failed = refreshOverlay(pkgroot, entry, lines)
+        if failed != "" {
+            LogWarn(
+                "fs: /usr overlay refresh failed",
+                Fields("mount\0" + entry.Point + "\0err\0" + failed)
+            )
+            continue
+        }
+        refreshed += 1
+    }
+    LogInfo("fs: /usr overlays refreshed", Fields("count\0" + format.I32(refreshed)))
+    .Ok
+}
+
+fn refreshOverlay(pkgroot String, old MountLine, lines texts.List) String {
+    const name = texts.Slice(old.Point, 5, text.ByteLen(old.Point))
+    var children = texts.NewList()
+    var index = 0
+    while index < lines.Len() {
+        const entry = ParseMountLine(lines.At(index))
+        index += 1
+        if !entry.Valid || entry.Parent != old.Id continue
+        if entry.Point == old.Point return "another mount is stacked on " + old.Point
+        children.Append(text.Copy(entry.Point))
+    }
+    const stage = refreshStageDir() + "/" + name
+    if !MakeTree(stage, 493) return "cannot create " + stage
+    const lower = refreshLowerDir() + "/" + name
+    const work = pkgroot + "/.usr" + name + "-fuse-work"
+    const upper = pkgroot + "/usr/" + name
+    if !FuseOverlay(lower, upper, work, stage) return "fuse-overlayfs did not mount"
+    index = 0
+    while index < children.Len() {
+        const child = children.At(index)
+        index += 1
+        const target = stage + texts.Slice(child, text.ByteLen(old.Point), text.ByteLen(child))
+        const moved = mountFailure(linux.Mount(child, target, "", linux.MoveMount(), ""))
+        if moved != "" {
+            discard linux.Unmount(stage, linux.Detach())
+            return "move " + child + ": " + moved
+        }
+    }
+    const detached = mountFailure(linux.Unmount(old.Point, linux.Detach()))
+    if detached != "" return "detach " + old.Point + ": " + detached
+    const placed = mountFailure(linux.Mount(stage, old.Point, "", linux.MoveMount(), ""))
+    if placed != "" return "move " + stage + ": " + placed
+    ""
+}
+
+fn bindUsrLower(lines texts.List) String {
+    var index = 0
+    while index < lines.Len() {
+        const entry = ParseMountLine(lines.At(index))
+        index += 1
+        if entry.Valid && entry.Point == refreshLowerDir() return ""
+    }
+    if !MakeTree(refreshLowerDir(), 493) return "cannot create " + refreshLowerDir()
+    const bound = mountFailure(linux.Mount("/usr", refreshLowerDir(), "", linux.BindMount(), ""))
+    if bound != "" return "bind /usr lower: " + bound
+    ""
+}
+
+fn directUsrChild(point String) bool {
+    if !text.StartsWith(point, "/usr/") return false
+    const rest = texts.Slice(point, 5, text.ByteLen(point))
+    rest != "" && !text.Contains(rest, "/")
+}
+
+// Reads one /proc/self/mountinfo line. Valid is false when the line does not
+// carry the separator and the filesystem type after it.
+fn ParseMountLine(line String) MountLine {
+    const invalid = MountLine { Valid = false Id = 0 Parent = 0 Point = "" Kind = "" }
+    const fields = texts.Fields(line)
+    var separator = 0
+    var index = 0
+    while index < fields.Len() {
+        if fields.At(index) == "-" {
+            separator = index
+            break
+        }
+        index += 1
+    }
+    if separator < 5 || separator + 1 >= fields.Len() return invalid
+    const id = texts.ParseUnsigned(fields.At(0), 10, 64) else {
+        return invalid
+    }
+    const parent = texts.ParseUnsigned(fields.At(1), 10, 64) else {
+        return invalid
+    }
+    MountLine {
+        Valid = true
+        Id = id
+        Parent = parent
+        Point = UnescapeMountPath(fields.At(4))
+        Kind = text.Copy(fields.At(separator + 1))
+    }
+}
+
+// Decodes the octal escapes the kernel writes for spaces, tabs, newlines and
+// backslashes in a mountinfo path.
+fn UnescapeMountPath(value String) String {
+    if !text.Contains(value, "\\") return text.Copy(value)
+    const length = text.ByteLen(value)
+    var result = ""
+    var start u64 = 0
+    var index u64 = 0
+    while index < length {
+        if texts.ByteAt(value, index) != 92 || index + 3 >= length {
+            index += 1
+            continue
+        }
+        const code = texts.ParseUnsigned(texts.Slice(value, index + 1, index + 4), 8, 8) else {
+            index += 1
+            continue
+        }
+        result = result + texts.Slice(value, start, index) + texts.FromCode(code)
+        index += 4
+        start = index
+    }
+    result + texts.Slice(value, start, length)
+}

@@ -104,6 +104,19 @@ struct PkgManager {
             }
         }
         if self.Prefix != "" {
+            match RefreshUsrOverlays(self.Prefix) {
+                Ok: {}
+                Err(why): LogWarn(
+                    "pkg: /usr overlays not refreshed before configure",
+                    Fields("err\0" + why)
+                )
+            }
+            match self.configurePending(self.Prefix) {
+                Ok: {}
+                Err(why): {
+                    return .Err("pkg install: " + why)
+                }
+            }
             CleanupCoreLibsFromPkgroot(self.Prefix)
             if Variable("USH_PROFILE") == "dev" {
                 EnsureDevGlibcSymlinks(self.Prefix)
@@ -131,6 +144,9 @@ struct PkgManager {
         }
         options.Append("--reinstall")
         appendAll(&options, PrefixAptOptions(self.Prefix, admin))
+        option(&options, "PackageManager::Configure=no")
+        option(&options, "DPkg::ConfigurePending=false")
+        option(&options, "APT::Immediate-Configure=false")
         option(&options, "Dpkg::Options::=--force-not-root")
         const excluded = texts.Fields(
             "/usr/share/man/* /usr/share/doc/* /usr/lib/*/libc.so.6 /usr/lib/*/libc-*.so " +
@@ -249,11 +265,24 @@ struct PkgManager {
     }
 
     fn fixDirectDpkg(self) Result<void, String> {
-        var arguments = texts.Fields("--configure -a")
+        match self.configurePending("/") {
+            Ok: {}
+            Err(why): {
+                return .Err("pkg fix: " + why)
+            }
+        }
+        Say("pkg: dpkg state repaired\n")
+        .Ok
+    }
+
+    // Runs dpkg --configure -a against the pkgroot database with instdir as
+    // the install root.
+    fn configurePending(self, instdir String) Result<void, String> {
+        var arguments = texts.Fields("--configure -a --force-confdef --force-confold")
         if self.Prefix != "" {
             match EnsurePkgAdminDir(self.Prefix) {
                 Ok(admin): {
-                    arguments.Append("--instdir=/")
+                    arguments.Append("--instdir=" + instdir)
                     arguments.Append("--admindir=" + admin)
                     appendAll(
                         &arguments,
@@ -276,7 +305,11 @@ struct PkgManager {
                 }
             }
         }
+        const bootstrapped = AptBootstrapped(program)
         var path = standardPath() + ":" + Variable("PATH")
+        if bootstrapped {
+            path = ExecDir() + ":" + path
+        }
         if self.Prefix != "" {
             path = self.Prefix + "/usr/sbin:" + self.Prefix + "/usr/bin:" + path
         }
@@ -289,25 +322,12 @@ struct PkgManager {
             return .Err(why)
         }
         entries = withEntry(entries, "LD_PRELOAD", shim)
-        const tools = Variable("USH_TOOLS_DIR")
-        if tools != "" && text.StartsWith(program, tools) {
-            var libraries = tools + "/usr/lib/" + Triplet() + ":" + tools + "/usr/lib"
-            const existing = Variable("LD_LIBRARY_PATH")
-            if existing != "" {
-                libraries = libraries + ":" + existing
-            }
-            entries = withEntry(entries, "LD_LIBRARY_PATH", libraries)
+        if bootstrapped {
+            entries = stagedToolsEnvironment(entries)
         }
         const ran = RunFiltered(program, "dpkg", arguments, environmentText(entries))
         removeHooks(hooks)
-        match ran {
-            Ok: {}
-            Err(why): {
-                return .Err("pkg fix: " + why)
-            }
-        }
-        Say("pkg: dpkg state repaired\n")
-        .Ok
+        ran
     }
 
     fn FixBroken(self) Result<void, String> {
@@ -408,18 +428,9 @@ struct PkgManager {
     }
 
     fn toolsEnvironment(self) texts.List {
-        var entries = cleanAptEnvironment()
-        const tools = Variable("USH_TOOLS_DIR")
-        if tools == "" return entries
-        const guest = ExecDir() + "/lib"
-        var libraries = guest + ":" + guest + "/" + Triplet() + ":" + tools + "/usr/lib/" +
-            Triplet() + ":" + tools + "/usr/lib"
-        const existing = Variable("LD_LIBRARY_PATH")
-        if existing != "" {
-            libraries = libraries + ":" + existing
-        }
-        entries = withEntry(entries, "LD_LIBRARY_PATH", libraries)
-        withEntry(entries, "DPKG_DATADIR", ExecDir() + "/share/dpkg")
+        const entries = cleanAptEnvironment()
+        if Variable("USH_TOOLS_DIR") == "" return entries
+        stagedToolsEnvironment(entries)
     }
 
     fn listFiles(self, name String) Result<texts.List, String> {
@@ -676,16 +687,7 @@ struct PkgManager {
     }
 
     fn bootstrapEnvironment(self, given texts.List) texts.List {
-        const tools = Variable("USH_TOOLS_DIR")
-        const guest = ExecDir() + "/lib"
-        var libraries = guest + ":" + guest + "/" + Triplet() + ":" + tools + "/usr/lib/" +
-            Triplet() + ":" + tools + "/usr/lib"
-        const existing = Variable("LD_LIBRARY_PATH")
-        if existing != "" {
-            libraries = libraries + ":" + existing
-        }
-        var entries = withEntry(given, "LD_LIBRARY_PATH", libraries)
-        entries = withEntry(entries, "DPKG_DATADIR", ExecDir() + "/share/dpkg")
+        const entries = stagedToolsEnvironment(given)
         withEntry(entries, "PATH", self.rawPackageBins() + ExecDir() + ":" + Variable("PATH"))
     }
 
@@ -728,6 +730,21 @@ struct PkgManager {
         option(&list, "Dpkg::Path=" + dpkgPath)
         list
     }
+}
+
+// Adds the library path and dpkg data dir of the apt and dpkg binaries staged
+// in the guest exec dir, followed by the same libraries in the tools dir.
+fn stagedToolsEnvironment(given texts.List) texts.List {
+    const tools = Variable("USH_TOOLS_DIR")
+    const guest = ExecDir() + "/lib"
+    var libraries = guest + ":" + guest + "/" + Triplet() + ":" + tools + "/usr/lib/" +
+        Triplet() + ":" + tools + "/usr/lib"
+    const existing = Variable("LD_LIBRARY_PATH")
+    if existing != "" {
+        libraries = libraries + ":" + existing
+    }
+    const entries = withEntry(given, "LD_LIBRARY_PATH", libraries)
+    withEntry(entries, "DPKG_DATADIR", ExecDir() + "/share/dpkg")
 }
 
 fn NewPkgManager(storage String, session String) PkgManager {

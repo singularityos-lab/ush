@@ -156,3 +156,43 @@ test "loaders leave the package root and libraries stay" {
     expect(gone)
     expect(kept)
 }
+
+test "the guest gets locked shadow files derived from the accounts" {
+    const base = scratch("ush-core-shadow")
+    discard fs.RemoveTree(base, 4096, 32)
+    discard MakeTree(base, 493)
+    discard linux.WriteWhole(
+        base + "/passwd",
+        bytes.FromText("root:x:0:0::/root:/bin/sh\nmirko:x:1001:1001::/home/mirko:/bin/sh\n")
+    )
+    discard linux.WriteWhole(base + "/group", bytes.FromText("root:x:0:\nwheel:x:10:mirko,root\n"))
+    DeriveShadowFiles(base)
+    const shadow = fs.ReadTextSync(base + "/shadow", 4096) else {
+        expect(false)
+        return
+    }
+    const gshadow = fs.ReadTextSync(base + "/gshadow", 4096) else {
+        expect(false)
+        return
+    }
+    discard fs.RemoveTree(base, 4096, 32)
+    expect(shadow == "root:*::0:99999:7:::\nmirko:*::0:99999:7:::\n")
+    expect(gshadow == "root:!::\nwheel:!::mirko,root\n")
+}
+
+test "the host shadow files stay as they are" {
+    const base = scratch("ush-core-shadow-host")
+    discard fs.RemoveTree(base, 4096, 32)
+    discard MakeTree(base, 493)
+    discard linux.WriteWhole(base + "/group", bytes.FromText("root:x:0:\n"))
+    discard linux.WriteWhole(base + "/gshadow", bytes.FromText("root:secret::\n"))
+    DeriveShadowFiles(base)
+    const gshadow = fs.ReadTextSync(base + "/gshadow", 4096) else {
+        expect(false)
+        return
+    }
+    const shadow = Exists(base + "/shadow")
+    discard fs.RemoveTree(base, 4096, 32)
+    expect(gshadow == "root:secret::\n")
+    expect(!shadow)
+}

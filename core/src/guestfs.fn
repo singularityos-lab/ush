@@ -170,6 +170,7 @@ fn guestEtc(guest GuestFs) String {
         CopyEntry("/etc/" + name, etc + "/" + name)
     }
     fixResolver(etc + "/resolv.conf")
+    DeriveShadowFiles(etc)
     const folders = texts.Fields(
         "apt dpkg pam.d security systemd dbus-1 xdg profile.d default ld.so.conf.d ssl " +
         "ca-certificates alternatives fonts X11 fnsh"
@@ -182,6 +183,42 @@ fn guestEtc(guest GuestFs) String {
         CopyEntry("/etc/" + name, etc + "/" + name)
     }
     ""
+}
+
+// Gives the guest the shadow and gshadow files Debian maintainer scripts
+// expect (passwd's postinst runs shadowconfig, which chowns both) when the host
+// keeps none. Every account and group gets a locked entry, so the guest view
+// matches the host's database and grants no password.
+fn DeriveShadowFiles(etc String) void {
+    deriveShadowFile(etc + "/passwd", etc + "/shadow", false)
+    deriveShadowFile(etc + "/group", etc + "/gshadow", true)
+}
+
+fn deriveShadowFile(source String, target String, groups bool) void {
+    if Exists(target) || IsLink(target) return
+    const content = fs.ReadTextSync(source, 4194304) else {
+        return
+    }
+    const lines = texts.Lines(content)
+    var out = ""
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if line == "" || text.StartsWith(line, "#") continue
+        const fields = texts.Split(line, 58)
+        const name = fields.At(0)
+        if name == "" continue
+        out += shadowEntry(name, fields, groups)
+    }
+    discard linux.WriteWhole(target, bytes.FromText(out))
+    discard linux.ChangeMode(target, 416)
+}
+
+fn shadowEntry(name String, fields texts.List, groups bool) String {
+    if !groups return name + ":*::0:99999:7:::\n"
+    if fields.Len() > 3 return name + ":!::" + fields.At(3) + "\n"
+    name + ":!::\n"
 }
 
 fn fixResolver(path String) void {

@@ -1,6 +1,7 @@
 package ush.core
 
 import linux
+import std.bytes
 import std.format
 import std.io
 import std.text
@@ -23,6 +24,7 @@ fn RunInitStage(config Config, arguments String) i32 {
         RuntimeDir = Variable("USH_HOST_RUNTIME_DIR")
         HomeDir = text.Copy(home)
         ToolsDir = Variable("USH_TOOLS_DIR")
+        UserToolsDir = UserToolsDir()
         Developer = profile.Developer
     }
     const failure = SetupGuest(guest)
@@ -145,6 +147,11 @@ fn RunShellStage(command String, profile Profile) i32 {
     discard linux.SetEnvironment(StageVariable(), "")
     discard linux.SetEnvironment("SHELL", "/usr/bin/fnsh")
     addGuestTools()
+    const manager = NewPkgManager(Variable("USH_STORAGE_DIR"), Variable("USH_SESSION_ID"))
+    if manager.Prefix != "" {
+        AddPackagePaths(manager.Prefix, profile.Developer)
+        discard linux.SetEnvironment("USH_PKG_PREFIX", manager.Prefix)
+    }
     if !profile.Developer {
         const socket = Variable("USH_NOTIF_SOCK")
         if socket != "" {
@@ -199,6 +206,60 @@ fn startJails() void {
         return
     }
     discard linux.SetEnvironment("USH_JAIL_SOCK", path)
+}
+
+// Puts what packages install in front of the search paths. A developer
+// shell registers the libraries with the loader instead, because
+// LD_LIBRARY_PATH would follow it into containers and shadow their own.
+fn AddPackagePaths(prefix String, developer bool) void {
+    const bins = texts.Join(PackageBinFolders(prefix), ":")
+    discard linux.SetEnvironment("PATH", bins + ":" + Variable("PATH"))
+    const libraries = PackageLibraryFolders(prefix)
+    if developer && registeredWithLoader(libraries) return
+    const existing = Variable("LD_LIBRARY_PATH")
+    if existing == "" {
+        discard linux.SetEnvironment("LD_LIBRARY_PATH", texts.Join(libraries, ":"))
+        return
+    }
+    discard linux.SetEnvironment("LD_LIBRARY_PATH", texts.Join(libraries, ":") + ":" + existing)
+}
+
+// The folders packages install programs into, searched in this order.
+fn PackageBinFolders(prefix String) texts.List {
+    var folders = texts.NewList()
+    folders.Append(prefix + "/usr/bin")
+    folders.Append(prefix + "/usr/sbin")
+    folders.Append(prefix + "/usr/games")
+    folders.Append(prefix + "/bin")
+    folders.Append(prefix + "/sbin")
+    folders
+}
+
+// The folders packages install libraries into, searched in this order.
+fn PackageLibraryFolders(prefix String) texts.List {
+    var folders = texts.NewList()
+    folders.Append(prefix + "/usr/lib/" + Triplet())
+    folders.Append(prefix + "/usr/lib")
+    folders.Append(prefix + "/lib/" + Triplet())
+    folders.Append(prefix + "/lib")
+    folders
+}
+
+fn registeredWithLoader(libraries texts.List) bool {
+    const content = texts.Join(libraries, "\n") + "\n"
+    match linux.WriteWhole("/etc/ld.so.conf.d/00-ush-pkglayer.conf", bytes.FromText(content)) {
+        Ok: {}
+        Err(error): {
+            return false
+        }
+    }
+    const program = linux.FindProgram("ldconfig")
+    if program != "" {
+        var vector = texts.NewList()
+        vector.Append("ldconfig")
+        discard linux.RunTool(linux.NewTool(program, ArgumentVector(vector)))
+    }
+    true
 }
 
 fn GuestToolsFolder(executable String) String {

@@ -1,0 +1,382 @@
+package ush.core
+
+import linux
+import std.format
+import std.fs
+import std.text
+import texts
+
+fn CompatFull() String {
+    "FULL"
+}
+
+fn CompatPartial() String {
+    "PARTIAL"
+}
+
+fn CompatBroken() String {
+    "BROKEN"
+}
+
+fn CompatUnknown() String {
+    "UNKNOWN"
+}
+
+fn ReasonSystemBus() String {
+    "requires D-Bus system bus"
+}
+
+fn ReasonSystemd() String {
+    "assumes system systemd (not --user)"
+}
+
+fn ReasonRoot() String {
+    "requires real host root"
+}
+
+fn ReasonKernelModule() String {
+    "loads kernel modules"
+}
+
+fn ReasonSetuid() String {
+    "requires setuid/capabilities"
+}
+
+fn ReasonFullProc() String {
+    "reads host /proc (real PIDs)"
+}
+
+// What a package needs from the host that the guest does not give, and
+// how far it works because of it.
+struct CompatProfile {
+    Package String
+    Level String
+    Reasons texts.List
+    Workarounds texts.List
+}
+
+// Checks an installed package against what the guest provides, reading
+// the dpkg database it was installed into.
+fn CheckPackage(manager PkgManager, name String) Result<CompatProfile, String> {
+    var status = texts.NewList()
+    status.Append("-s")
+    status.Append(text.Copy(name))
+    const output = match manager.dpkgQuery(status) {
+        Ok(found): found
+        Err(why): ""
+    }
+    if !text.Contains(output, "Status: install ok installed") {
+        return .Err("package " + name + " not installed")
+    }
+    const files = match manager.listFiles(name) {
+        Ok(found): found
+        Err(why): texts.NewList()
+    }
+    const scripts = manager.adminDir() + "/info/" + name + "."
+    var reasons = texts.NewList()
+    if needsSystemBus(files, scripts) {
+        reasons.Append(ReasonSystemBus())
+    }
+    if anyContains(files, "/systemd/system/") {
+        reasons.Append(ReasonSystemd())
+    }
+    if loadsModules(files) {
+        reasons.Append(ReasonKernelModule())
+    }
+    if hasSetuid(files, manager.installRoot()) {
+        reasons.Append(ReasonSetuid())
+    }
+    if readsHostProc(scripts) {
+        reasons.Append(ReasonFullProc())
+    }
+    const level = AssessLevel(reasons)
+    const workarounds = SuggestWorkarounds(reasons)
+    .Ok(CompatProfile {
+        Package = text.Copy(name)
+        Level = level
+        Reasons = reasons
+        Workarounds = workarounds
+    })
+}
+
+fn needsSystemBus(files texts.List, scripts String) bool {
+    if anyContains(files, "/dbus-1/system.d/") return true
+    if anyContains(files, "/dbus-1/system-services/") return true
+    const names = texts.Fields("postinst preinst")
+    var index = 0
+    while index < names.Len() {
+        const content = scriptText(scripts + names.At(index))
+        index += 1
+        if SystemBusScript(content) return true
+    }
+    false
+}
+
+// Tells whether a maintainer script starts or talks to the system bus.
+fn SystemBusScript(content String) bool {
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if after(line, "dbus-daemon", "system") return true
+        if after(line, "--system", "dbus") return true
+    }
+    false
+}
+
+fn after(line String, first String, second String) bool {
+    const at = match text.Find(line, first) {
+        Some(found): found
+        None: {
+            return false
+        }
+    }
+    const rest = texts.Slice(line, at + text.ByteLen(first), text.ByteLen(line))
+    text.Contains(rest, second)
+}
+
+fn loadsModules(files texts.List) bool {
+    var index = 0
+    while index < files.Len() {
+        const file = files.At(index)
+        index += 1
+        if text.EndsWith(file, ".ko") || text.Contains(file, "/kernel/") return true
+    }
+    false
+}
+
+fn hasSetuid(files texts.List, root String) bool {
+    var index = 0
+    while index < files.Len() {
+        const file = files.At(index)
+        index += 1
+        if (linkMode(root + file) & 3072) != 0 return true
+    }
+    false
+}
+
+fn linkMode(path String) u32 {
+    const status = linux.LinkStatus(path) else {
+        return 0
+    }
+    status.Mode
+}
+
+fn readsHostProc(scripts String) bool {
+    const names = texts.Fields("postinst preinst postrm")
+    var index = 0
+    while index < names.Len() {
+        const content = scriptText(scripts + names.At(index))
+        index += 1
+        if HostProcScript(content) return true
+    }
+    false
+}
+
+// Tells whether a maintainer script reads the processes of the host.
+fn HostProcScript(content String) bool {
+    if text.Contains(content, "ls /proc") || text.Contains(content, "cat /proc") return true
+    const size = text.ByteLen(content)
+    var from u64 = 0
+    while from < size {
+        const rest = texts.Slice(content, from, size)
+        const at = match text.Find(rest, "/proc/") {
+            Some(found): found
+            None: {
+                return false
+            }
+        }
+        const next = from + at + 6
+        if next < size && isDigit(texts.ByteAt(content, next)) return true
+        from = from + at + 1
+    }
+    false
+}
+
+fn isDigit(byte u64) bool {
+    byte >= 48 && byte <= 57
+}
+
+fn anyContains(files texts.List, part String) bool {
+    var index = 0
+    while index < files.Len() {
+        if text.Contains(files.At(index), part) return true
+        index += 1
+    }
+    false
+}
+
+fn scriptText(path String) String {
+    match fs.ReadTextSync(path, 16777216) {
+        Ok(content): content
+        Err(error): ""
+    }
+}
+
+// The level a package works at given what it needs.
+fn AssessLevel(reasons texts.List) String {
+    if reasons.Len() == 0 return CompatFull()
+    if reasons.Contains(ReasonKernelModule()) || reasons.Contains(ReasonRoot()) {
+        return CompatBroken()
+    }
+    CompatPartial()
+}
+
+// What the user can do about each need, in the order they were found.
+fn SuggestWorkarounds(reasons texts.List) texts.List {
+    var workarounds = texts.NewList()
+    var index = 0
+    while index < reasons.Len() {
+        const suggestion = workaroundFor(reasons.At(index))
+        index += 1
+        if suggestion != "" {
+            workarounds.Append($suggestion)
+        }
+    }
+    workarounds
+}
+
+fn workaroundFor(reason String) String {
+    if reason == ReasonSystemBus() {
+        return "Configure the D-Bus proxy in the USH broker for this interface"
+    }
+    if reason == ReasonSystemd() {
+        return "Use 'pkg inspect' to view units and enable them with systemctl --user"
+    }
+    if reason == ReasonSetuid() return "Request device.access permission via USH broker"
+    if reason == ReasonFullProc() {
+        return "The process will not see host PIDs - may work partially"
+    }
+    if reason == ReasonKernelModule() {
+        return "Module loading not supported in guest - install the module on the host"
+    }
+    ""
+}
+
+// The report `pkg compat <package>` prints.
+fn CompatReport(profile CompatProfile) String {
+    var report = "\n" + paint(levelColor(profile.Level),
+        "=== Compatibility: " + profile.Package + " [" + profile.Level + "]") + "\n\n"
+    if profile.Reasons.Len() > 0 {
+        report = report + "Issues detected:\n" + bullets(profile.Reasons) + "\n"
+    }
+    if profile.Workarounds.Len() > 0 {
+        report = report + "Suggestions:\n" + bullets(profile.Workarounds) + "\n"
+    }
+    if profile.Level == CompatFull() {
+        report = report + "  No compatibility issues detected.\n"
+    }
+    report
+}
+
+fn levelColor(level String) String {
+    if level == CompatFull() return "1;32"
+    if level == CompatPartial() return "1;33"
+    if level == CompatBroken() return "1;31"
+    "1;37"
+}
+
+fn bullets(items texts.List) String {
+    var lines = ""
+    var index = 0
+    while index < items.Len() {
+        lines = lines + "  - " + items.At(index) + "\n"
+        index += 1
+    }
+    lines
+}
+
+// The packages `pkg compat` checks when given none.
+fn CompatSuite() texts.List {
+    texts.Fields(
+        "curl wget git htop vim nano python3 nodejs sqlite3 nginx openssh-client"
+    )
+}
+
+// Checks every package of the suite and counts the levels.
+fn RunCompatSuite(manager PkgManager) void {
+    Say("=== USH compat test suite ===\n\n")
+    const suite = CompatSuite()
+    var full = 0
+    var partial = 0
+    var broken = 0
+    var unknown = 0
+    var index = 0
+    while index < suite.Len() {
+        const name = suite.At(index)
+        index += 1
+        const profile = match CheckPackage(manager, name) {
+            Ok(found): found
+            Err(why): {
+                Say("  SKIP " + name + " (" + why + ")\n")
+                continue
+            }
+        }
+        Say("  " + PadRight(name, 16) + " [" + profile.Level + "]\n")
+        if profile.Level == CompatFull() {
+            full += 1
+        }
+        if profile.Level == CompatPartial() {
+            partial += 1
+        }
+        if profile.Level == CompatBroken() {
+            broken += 1
+        }
+        if profile.Level == CompatUnknown() {
+            unknown += 1
+        }
+    }
+    Say(
+        "\nResults: FULL=" + format.I32(full) + " PARTIAL=" + format.I32(partial) +
+        " BROKEN=" + format.I32(broken) + " UNKNOWN=" + format.I32(unknown) + "\n"
+    )
+}
+
+// Pads a text with spaces up to a width, as `%-Ns` does.
+fn PadRight(value String, width u64) String {
+    var padded = text.Copy(value)
+    var size = text.ByteLen(value)
+    while size < width {
+        padded = padded + " "
+        size += 1
+    }
+    padded
+}
+
+// Lists the lines of a maintainer script that touch the system, with
+// their numbers.
+fn MaintainerScriptReport(manager PkgManager, name String, script String) Result<String, String> {
+    const path = manager.adminDir() + "/info/" + name + "." + script
+    if !Exists(path) return .Err("script not found: " + path)
+    const content = fs.ReadTextSync(path, 16777216) else {
+        return .Err("cannot read " + path)
+    }
+    var report = "=== Test maintainer script: " + name + "." + script + " ===\n\n"
+    report = report + "Size: " + format.U64(text.ByteLen(content)) + " bytes\n"
+    const lines = texts.Split(content, 10)
+    var sensitive = ""
+    var count = 0
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if !SensitiveLine(line) continue
+        sensitive = sensitive + "  L" + format.I32(index) + ": " + line + "\n"
+        count += 1
+    }
+    if count == 0 return .Ok(report + "\nNo sensitive lines detected.\n")
+    .Ok(report + "\nSensitive lines (" + format.I32(count) + "):\n" + sensitive)
+}
+
+// Tells whether a script line touches services, modules, users or kernel
+// settings.
+fn SensitiveLine(line String) bool {
+    const words = texts.Fields("systemctl dbus modprobe insmod setcap adduser useradd /proc/sys")
+    var index = 0
+    while index < words.Len() {
+        if text.Contains(line, words.At(index)) return true
+        index += 1
+    }
+    spaced(line, "chmod", "+s")
+}

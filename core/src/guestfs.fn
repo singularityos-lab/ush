@@ -13,6 +13,7 @@ struct GuestFs {
     RuntimeDir String
     HomeDir String
     ToolsDir String
+    UserToolsDir String
     Developer bool
 
     fn at(self, path String) String {

@@ -306,3 +306,12 @@ test "the guest refuses the calls that reach the host" {
     expect(writable.Len() == 8)
     expect(GuestWritablePaths("/h", "/h", "").Len() == 6)
 }
+
+test "package paths lead the search order" {
+    const bins = PackageBinFolders("/p")
+    expect(bins.Len() == 5)
+    expect(bins.At(0) == "/p/usr/bin" && bins.At(4) == "/p/sbin")
+    const libraries = PackageLibraryFolders("/p")
+    expect(libraries.Len() == 4)
+    expect(libraries.At(0) == "/p/usr/lib/" + Triplet() && libraries.At(3) == "/p/lib")
+}

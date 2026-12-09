@@ -47,6 +47,7 @@ fn guestUsr(guest GuestFs) bool {
     seedDebconfBase(guest, pkgUsr)
     seedShadowTools(guest, pkgUsr)
     seedBash(guest, pkgUsr)
+    seedShell(guest, pkgUsr)
     unshadowImageBinaries(pkgroot, pkgUsr)
     const entries = Names("/usr")
     var overlaid = 0
@@ -270,6 +271,63 @@ fn bashIn(tools String) String {
     ""
 }
 
+// Gives the guest Debian's /bin/sh: the staged dash, reached as
+// /usr/bin/sh over the image's own shell, so maintainer scripts run under
+// the shell they were written for.
+fn seedShell(guest GuestFs, pkgUsr String) void {
+    const source = stagedProgram(guest, "dash")
+    if source == "" return
+    const bin = pkgUsr + "/bin"
+    if !MakeTree(bin, 493) return
+    if !Exists(bin + "/dash") && !copied(source, bin + "/dash") return
+    if linkTarget(bin + "/sh") == "dash" return
+    discard linux.RemovePath(bin + "/sh")
+    match linux.SymbolicLink("dash", bin + "/sh") {
+        Ok: LogInfo("fs: seeded dash as the guest /bin/sh", texts.NewList())
+        Err(error): {}
+    }
+}
+
+fn copied(source String, target String) bool {
+    match linux.CopyFile(source, target, 493) {
+        Ok: true
+        Err(error): false
+    }
+}
+
+fn linkTarget(path String) String {
+    const target = linux.ReadLink(path) else {
+        return ""
+    }
+    target
+}
+
+// Finds a program in the tools tree the guest uses, then in the user's,
+// or gives an empty text. The user's tree sits in the host home, which the
+// guest root hides, so the host path is tried as well.
+fn stagedProgram(guest GuestFs, name String) String {
+    var trees = texts.NewList()
+    trees.Append(text.Copy(guest.ToolsDir))
+    trees.Append(text.Copy(guest.UserToolsDir))
+    var index = 0
+    while index < trees.Len() {
+        const tree = trees.At(index)
+        index += 1
+        if tree == "" continue
+        const inGuest = programIn(guest.at(tree), name)
+        if inGuest != "" return inGuest
+        const onHost = programIn(tree, name)
+        if onHost != "" return onHost
+    }
+    ""
+}
+
+fn programIn(tree String, name String) String {
+    if Exists(tree + "/bin/" + name) return tree + "/bin/" + name
+    if Exists(tree + "/usr/bin/" + name) return tree + "/usr/bin/" + name
+    ""
+}
+
 fn unshadowImageBinaries(pkgroot String, pkgUsr String) void {
     const folders = texts.Fields("bin sbin")
     var at = 0
@@ -285,6 +343,7 @@ fn unshadowImageBinaries(pkgroot String, pkgUsr String) void {
             if text.StartsWith(name, "perl") || text.StartsWith(name, "debconf") {
                 continue
             }
+            if name == "sh" continue
             if !Exists("/usr/" + folder + "/" + name) continue
             const aside = pkgroot + "/.shadowed/usr/" + folder
             if !MakeTree(aside, 493) return
@@ -343,7 +402,8 @@ fn stagedTools() texts.List {
     var staged = BlockedPackageTools()
     const helpers = texts.Fields(
         "dpkg-deb dpkg-split dpkg-query dpkg-trigger dpkg-divert " +
-        "update-alternatives dpkg-maintscript-helper tar gpgv apt-key"
+        "dpkg-statoverride dpkg-realpath update-alternatives " +
+        "dpkg-maintscript-helper tar gpgv apt-key"
     )
     var index = 0
     while index < helpers.Len() {

@@ -82,6 +82,15 @@ fn debianFor(machine String) String {
 fn EnsureApt() Result<void, String> {
     if AptGetPath() != "" && DpkgPath() != "" {
         linkMethods(ToolsDir())
+        match completeUserTools() {
+            Ok: {}
+            Err(why): {
+                var fields = texts.NewList()
+                fields.Append("err")
+                fields.Append($why)
+                LogWarn("tools: cannot complete the tools tree", fields)
+            }
+        }
         return .Ok
     }
     complain(
@@ -125,7 +134,7 @@ fn RequiredPackages() texts.List {
         "libsystemd0 s/systemd libmd0 libm/libmd " +
         "libselinux1 libs/libselinux tar t/tar libacl1 a/acl " +
         "gpgv g/gpgv debian-archive-keyring d/debian-archive-keyring " +
-        "bash b/bash libtinfo6 n/ncurses perl-base p/perl " +
+        "bash b/bash libtinfo6 n/ncurses dash d/dash perl-base p/perl " +
         "debconf d/debconf libcrypt1 libx/libxcrypt libc-bin g/glibc"
     )
 }
@@ -143,18 +152,7 @@ fn bootstrapInto(directory String, architecture String) Result<void, String> {
             "), check your internet connection: " + why
         )
     }
-    const packages = RequiredPackages()
-    var failed = texts.NewList()
-    var at = 0
-    while at + 1 < packages.Len() {
-        const name = packages.At(at)
-        at += 2
-        if haveTool(directory, name) continue
-        const fetched = fetchPackage(index, name, directory)
-        if fetched != "" {
-            failed.Append(text.Copy(name))
-        }
-    }
+    const failed = fetchPackages(index, directory, RequiredPackages())
     linkMethods(directory)
     const missing = missingTools(directory)
     if missing == "" {
@@ -171,6 +169,69 @@ fn bootstrapInto(directory String, architecture String) Result<void, String> {
         "tools: bootstrap completed but binaries not found: " + missing +
         " (looked in " + directory + ")"
     )
+}
+
+// Downloads into the user's tree the programs neither tree holds, so a
+// tools tree from an older release, the read-only image one included,
+// gains them without starting over.
+fn completeUserTools() Result<void, String> {
+    const directory = UserToolsDir()
+    const missing = missingPrograms(directory)
+    if missing.Len() == 0 return .Ok
+    if !MakeTree(directory, 493) return .Err("mkdir " + directory)
+    const architecture = DebianArchitecture()
+    if architecture == "" {
+        return .Err("arch: unsupported architecture " + linux.Machine())
+    }
+    const index = packageIndex(architecture) else why {
+        return .Err(why)
+    }
+    const failed = fetchPackages(index, directory, missing)
+    if failed.Len() > 0 {
+        return .Err("could not download: " + texts.Join(failed, ", "))
+    }
+    .Ok
+}
+
+fn missingPrograms(directory String) texts.List {
+    const packages = RequiredPackages()
+    const programs = ProgramPackages()
+    var missing = texts.NewList()
+    var index = 0
+    while index < programs.Len() {
+        const name = programs.At(index)
+        index += 1
+        if haveTool(ToolsDir(), name) || haveTool(directory, name) continue
+        var at = 0
+        while at + 1 < packages.Len() {
+            if packages.At(at) == name {
+                missing.Append(text.Copy(name))
+                missing.Append(text.Copy(packages.At(at + 1)))
+            }
+            at += 2
+        }
+    }
+    missing
+}
+
+// The required packages named after the program they ship.
+fn ProgramPackages() texts.List {
+    texts.Fields("dash")
+}
+
+fn fetchPackages(index String, directory String, packages texts.List) texts.List {
+    var failed = texts.NewList()
+    var at = 0
+    while at + 1 < packages.Len() {
+        const name = packages.At(at)
+        at += 2
+        if haveTool(directory, name) continue
+        const fetched = fetchPackage(index, name, directory)
+        if fetched != "" {
+            failed.Append(text.Copy(name))
+        }
+    }
+    failed
 }
 
 fn missingTools(directory String) String {

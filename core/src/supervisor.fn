@@ -884,8 +884,10 @@ fn SuperviseUntilExit(
     discard poller.Watch(report.Reader, 2)
     var open = listening
     var pending = ""
+    var guard = NewResourceGuard(process, guardInterval(), 100)
     while true {
         reapWorkers(&state.Workers)
+        discard CheckGuard(&guard)
         const ready = poller.Wait(1000) else error {
             break
         }

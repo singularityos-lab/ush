@@ -1,0 +1,378 @@
+package ush.core
+
+import linux
+import std.format
+import std.fs
+import std.text
+import texts
+
+// Watches the memory and CPU of a guest process tree. It kills the tree only
+// when it uses all of the system memory, which is what freezes a machine; CPU
+// is shown as a share of the whole machine and never kills.
+struct ResourceGuard {
+    Process i32
+    Group String
+    Processors u64
+    Interval u64
+    LastAt u64
+    LastCpu u64
+    MemoryLimit u64
+    Killed bool
+}
+
+// What one check measured: the tree's unreclaimable memory and the machine's
+// total, in bytes, and the CPU share since the previous check, in percent.
+struct GuardReading {
+    Used u64
+    Total u64
+    Cpu u64
+}
+
+// Starts watching process. The guard measures at most once per interval and
+// kills when the memory reaches limit percent of the system's.
+fn NewResourceGuard(process i32, interval u64, limit u64) ResourceGuard {
+    var processors = linux.Processors()
+    if processors == 0 {
+        processors = 1
+    }
+    const group = CgroupOf(process)
+    ResourceGuard {
+        Process = process
+        Group = text.Copy(group)
+        Processors = processors
+        Interval = interval
+        LastAt = linux.MonotonicMicroseconds()
+        LastCpu = guardCpu(process, group)
+        MemoryLimit = limit
+        Killed = false
+    }
+}
+
+// Measures the tree when the interval has passed and acts on the reading.
+// Returns true once the guard has killed the tree.
+fn CheckGuard(&guard ResourceGuard) bool {
+    if guard.Killed return true
+    const now = linux.MonotonicMicroseconds()
+    if now - guard.LastAt < guard.Interval return false
+    const cpu = guardCpu(guard.Process, guard.Group)
+    var share u64 = 0
+    const elapsed = now - guard.LastAt
+    if cpu > guard.LastCpu && elapsed > 0 {
+        share = (cpu - guard.LastCpu) * 100 / (elapsed * guard.Processors)
+    }
+    guard.LastAt = now
+    guard.LastCpu = cpu
+    const reading = GuardReading {
+        Used = guardMemory(guard.Process, guard.Group)
+        Total = MemoryTotal()
+        Cpu = share
+    }
+    const verdict = GuardVerdict(reading, guard.MemoryLimit)
+    const used = format.U64(Percent(reading.Used, reading.Total))
+    if verdict == "warn" {
+        Complain(
+            escape() + "[1;33mUSH: RAM " + used +
+            "% of system memory, approaching limit (CPU " + format.U64(reading.Cpu) +
+            "%)" + escape() + "[0m\r"
+        )
+        return false
+    }
+    if verdict != "kill" return false
+    LogWarn(
+        "resourceguard: killing process tree (memory exhausted)",
+        Fields(
+            "pid\0" + format.I32(guard.Process) + "\0mem_pct\0" +
+            used + "\0cpu_pct\0" + format.U64(reading.Cpu)
+        )
+    )
+    Complain(
+        "\n" + escape() + "[1;31mUSH: process killed: used " + used +
+        "% of system memory (CPU " + format.U64(reading.Cpu) + "%)" + escape() + "[0m\n"
+    )
+    KillTree(guard.Process)
+    guard.Killed = true
+    true
+}
+
+// Decides what a reading calls for: "kill" at the limit, "warn" from nine
+// tenths of it, "" otherwise. Without a known total nothing is decided.
+fn GuardVerdict(reading GuardReading, limit u64) String {
+    if reading.Total == 0 return ""
+    if reading.Used * 100 >= reading.Total * limit return "kill"
+    if reading.Used * 1000 >= reading.Total * limit * 9 return "warn"
+    ""
+}
+
+// Returns part as a whole percentage of total, 0 when total is 0.
+fn Percent(part u64, total u64) u64 {
+    if total == 0 return 0
+    part * 100 / total
+}
+
+// Returns the cgroup v2 directory of process when it accounts memory, or ""
+// so the caller measures through /proc instead.
+fn CgroupOf(process i32) String {
+    const content = fs.ReadTextSync("/proc/" + format.I32(process) + "/cgroup", 65536) else {
+        return ""
+    }
+    const directory = CgroupPath(content)
+    if directory == "" return ""
+    const present = match fs.Exists(directory + "/memory.current") {
+        Ok(found): found
+        Err(error): false
+    }
+    if !present return ""
+    directory
+}
+
+// Turns the unified hierarchy line "0::<path>" of a /proc/<pid>/cgroup file
+// into its directory under /sys/fs/cgroup.
+fn CgroupPath(content String) String {
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if !text.StartsWith(line, "0::") continue
+        return texts.CleanPath("/sys/fs/cgroup/" + texts.Slice(line, 3, text.ByteLen(line)))
+    }
+    ""
+}
+
+// Returns the memory a cgroup charges that the kernel cannot simply drop:
+// memory.current without the file cache, which the kernel reclaims on its
+// own. Shared memory is part of the cache but has nothing behind it without
+// swap, so it stays counted.
+fn CgroupMemoryInUse(current u64, stat String) u64 {
+    const file = StatValue(stat, "file") else {
+        return current
+    }
+    const shared = match StatValue(stat, "shmem") {
+        Ok(found): found
+        Err(why): 0
+    }
+    if file > current + shared return 0
+    current - file + shared
+}
+
+// Reads the value of key from a flat "key value" kernel file such as
+// memory.stat or cpu.stat.
+fn StatValue(content String, key String) Result<u64, String> {
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Fields(lines.At(index))
+        index += 1
+        if fields.Len() != 2 || fields.At(0) != key continue
+        match texts.ParseUnsigned(fields.At(1), 10, 64) {
+            Ok(found): {
+                return .Ok(found)
+            }
+            Err(error): {}
+        }
+    }
+    .Err(key + " is missing")
+}
+
+// Reads MemTotal from /proc/meminfo, in bytes.
+fn MemoryTotal() u64 {
+    const content = fs.ReadTextSync("/proc/meminfo", 65536) else {
+        return 0
+    }
+    MemInfoTotal(content)
+}
+
+// Reads MemTotal, in bytes, from the text of /proc/meminfo.
+fn MemInfoTotal(content String) u64 {
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Fields(lines.At(index))
+        index += 1
+        if fields.Len() < 2 || fields.At(0) != "MemTotal:" continue
+        const kilobytes = texts.ParseUnsigned(fields.At(1), 10, 64) else {
+            return 0
+        }
+        return kilobytes * 1024
+    }
+    0
+}
+
+// Returns the process ids below process, children first found first, read
+// from /proc/<pid>/task/<pid>/children. Ids already seen are skipped, so a
+// reused id cannot loop the walk.
+fn Descendants(process i32) texts.List {
+    var found = texts.NewList()
+    var seen = texts.NewList()
+    seen.Append(format.I32(process))
+    var queue = texts.NewList()
+    queue.Append(format.I32(process))
+    var cursor = 0
+    while cursor < queue.Len() {
+        const current = text.Copy(queue.At(cursor))
+        cursor += 1
+        const path = "/proc/" + current + "/task/" + current + "/children"
+        const content = fs.ReadTextSync(path, 1048576) else {
+            continue
+        }
+        const children = texts.Fields(content)
+        var index = 0
+        while index < children.Len() {
+            const child = children.At(index)
+            index += 1
+            if seen.Contains(child) continue
+            seen.Append(text.Copy(child))
+            found.Append(text.Copy(child))
+            queue.Append(text.Copy(child))
+        }
+    }
+    found
+}
+
+// Sends SIGKILL to process and everything below it. The tree is collected
+// before the first signal, so a child reparented during the kill cannot
+// escape.
+fn KillTree(process i32) void {
+    var targets = Descendants(process)
+    targets.Append(format.I32(process))
+    var index = 0
+    while index < targets.Len() {
+        const target = targets.At(index)
+        index += 1
+        const number = texts.ParseUnsigned(target, 10, 31) else {
+            continue
+        }
+        const id = i32.From(number) else {
+            continue
+        }
+        discard linux.Signal(id, 9)
+    }
+}
+
+// Returns the CPU time of the tree in microseconds, from the cgroup when
+// there is one and from /proc otherwise.
+fn guardCpu(process i32, group String) u64 {
+    if group != "" {
+        match fs.ReadTextSync(group + "/cpu.stat", 65536) {
+            Ok(content): match StatValue(content, "usage_usec") {
+                Ok(found): {
+                    return found
+                }
+                Err(why): {}
+            }
+            Err(error): {}
+        }
+    }
+    var targets = Descendants(process)
+    targets.Append(format.I32(process))
+    var total u64 = 0
+    var index = 0
+    while index < targets.Len() {
+        const target = targets.At(index)
+        index += 1
+        const content = fs.ReadTextSync("/proc/" + target + "/stat", 65536) else {
+            continue
+        }
+        total += ProcessCpu(content)
+    }
+    total
+}
+
+// Returns user plus system time, in microseconds, from the text of a
+// /proc/<pid>/stat file. The command name in parentheses may hold spaces,
+// so the fields are counted after its closing parenthesis.
+fn ProcessCpu(content String) u64 {
+    var close = text.ByteLen(content)
+    while close > 0 && texts.ByteAt(content, close - 1) != 41 {
+        close -= 1
+    }
+    if close == 0 return 0
+    const fields = texts.Fields(texts.Slice(content, close, text.ByteLen(content)))
+    if fields.Len() < 13 return 0
+    const user = texts.ParseUnsigned(fields.At(11), 10, 64) else {
+        return 0
+    }
+    const system = texts.ParseUnsigned(fields.At(12), 10, 64) else {
+        return 0
+    }
+    (user + system) * 10000
+}
+
+// Returns the memory the tree holds, in bytes: the cgroup's unreclaimable
+// charge when there is one, the resident memory of every process otherwise.
+// Shared pages count once per process, which errs on the safe side.
+fn guardMemory(process i32, group String) u64 {
+    if group != "" {
+        match fs.ReadTextSync(group + "/memory.current", 4096) {
+            Ok(current): match texts.ParseUnsigned(texts.Trim(current), 10, 64) {
+                Ok(charged): {
+                    const stat = match fs.ReadTextSync(group + "/memory.stat", 65536) {
+                        Ok(found): found
+                        Err(error): ""
+                    }
+                    return CgroupMemoryInUse(charged, stat)
+                }
+                Err(error): {}
+            }
+            Err(error): {}
+        }
+    }
+    var targets = Descendants(process)
+    targets.Append(format.I32(process))
+    var resident u64 = 0
+    var index = 0
+    while index < targets.Len() {
+        const target = targets.At(index)
+        index += 1
+        const content = fs.ReadTextSync("/proc/" + target + "/status", 65536) else {
+            continue
+        }
+        resident += ResidentBytes(content)
+    }
+    resident
+}
+
+// Reads VmRSS, in bytes, from the text of a /proc/<pid>/status file. Kernel
+// threads and processes that already ended have none and count as 0.
+fn ResidentBytes(content String) u64 {
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Fields(lines.At(index))
+        index += 1
+        if fields.Len() < 2 || fields.At(0) != "VmRSS:" continue
+        const kilobytes = texts.ParseUnsigned(fields.At(1), 10, 64) else {
+            return 0
+        }
+        return kilobytes * 1024
+    }
+    0
+}
+
+// Waits for process to end while a resource guard watches its tree, checking
+// every three seconds. Without a process descriptor or a poller it waits
+// unguarded.
+fn WaitGuarded(process i32) Result<linux.Ended, linux.Error> {
+    const ending = linux.OpenProcess(process) else error {
+        return linux.WaitFor(process)
+    }
+    const poller = linux.NewPoller() else error {
+        linux.CloseDescriptor(ending)
+        return linux.WaitFor(process)
+    }
+    discard poller.Watch(ending, 1)
+    var guard = NewResourceGuard(process, guardInterval(), 100)
+    while true {
+        const ready = poller.Wait(1000) else error {
+            break
+        }
+        if !ready.TimedOut break
+        discard CheckGuard(&guard)
+    }
+    linux.CloseDescriptor(ending)
+    linux.WaitFor(process)
+}
+
+fn guardInterval() u64 {
+    3000000
+}

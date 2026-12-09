@@ -279,7 +279,7 @@ fn runParent(
             Trusted = core.TrustedDevDirs(policy, false)
         }, started.Process)
     } else {
-        linux.WaitFor(started.Process)
+        core.WaitGuarded(started.Process)
     }
     const ended = waited else {
         core.SetSessionState(&session, "stopped")

@@ -91,3 +91,46 @@ func TestRemoveLoadersKeepsLibraries(t *testing.T) {
 		t.Fatalf("library removed: %v", err)
 	}
 }
+
+func TestDeriveShadowFilesLocksEveryEntry(t *testing.T) {
+	etc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(etc, "passwd"), []byte("root:x:0:0::/root:/bin/sh\nmirko:x:1001:1001::/home/mirko:/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(etc, "group"), []byte("root:x:0:\nwheel:x:10:mirko,root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	deriveShadowFiles(etc)
+	shadow, err := os.ReadFile(filepath.Join(etc, "shadow"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(shadow) != "root:*::0:99999:7:::\nmirko:*::0:99999:7:::\n" {
+		t.Fatalf("shadow = %q", shadow)
+	}
+	gshadow, err := os.ReadFile(filepath.Join(etc, "gshadow"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gshadow) != "root:!::\nwheel:!::mirko,root\n" {
+		t.Fatalf("gshadow = %q", gshadow)
+	}
+}
+
+func TestDeriveShadowFilesKeepsTheHostFiles(t *testing.T) {
+	etc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(etc, "group"), []byte("root:x:0:\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(etc, "gshadow"), []byte("root:secret::\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	deriveShadowFiles(etc)
+	gshadow, _ := os.ReadFile(filepath.Join(etc, "gshadow"))
+	if string(gshadow) != "root:secret::\n" {
+		t.Fatalf("gshadow = %q", gshadow)
+	}
+	if _, err := os.Stat(filepath.Join(etc, "shadow")); !os.IsNotExist(err) {
+		t.Fatalf("shadow without passwd: %v", err)
+	}
+}

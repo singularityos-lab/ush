@@ -736,6 +736,8 @@ func (g *GuestFS) setupEtc() error {
 	// stub at 127.0.0.53 is unreachable inside the guest net namespace).
 	fixResolvConf(filepath.Join(etcDst, "resolv.conf"))
 
+	deriveShadowFiles(etcDst)
+
 	// Copy directories (recursive, best-effort).
 	for _, d := range essentialDirs {
 		src := filepath.Join("/etc", d)
@@ -778,6 +780,44 @@ func (g *GuestFS) setupEtc() error {
 
 	ushlog.Debug("fs: /etc configured via tmpfs+copy")
 	return nil
+}
+
+// deriveShadowFiles gives the guest the shadow and gshadow files Debian
+// maintainer scripts expect (passwd's postinst runs shadowconfig, which chowns
+// both) when the host keeps none. Every account and group gets a locked entry,
+// so the guest view matches the host's database and grants no password.
+func deriveShadowFiles(etc string) {
+	deriveShadowFile(filepath.Join(etc, "passwd"), filepath.Join(etc, "shadow"), func(fields []string) string {
+		return fields[0] + ":*::0:99999:7:::\n"
+	})
+	deriveShadowFile(filepath.Join(etc, "group"), filepath.Join(etc, "gshadow"), func(fields []string) string {
+		members := ""
+		if len(fields) > 3 {
+			members = fields[3]
+		}
+		return fields[0] + ":!::" + members + "\n"
+	})
+}
+
+func deriveShadowFile(source, target string, entry func([]string) string) {
+	if _, err := os.Lstat(target); err == nil {
+		return
+	}
+	data, err := os.ReadFile(source)
+	if err != nil {
+		return
+	}
+	var out strings.Builder
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Split(line, ":")
+		if line == "" || fields[0] == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out.WriteString(entry(fields))
+	}
+	if err := os.WriteFile(target, []byte(out.String()), 0o640); err != nil {
+		ushlog.Warn("fs: unable to write "+filepath.Base(target), "err", err)
+	}
 }
 
 // ensureDebianSources ensures that /etc/apt/sources.list in the guest contains

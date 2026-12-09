@@ -11,7 +11,7 @@ package linux 0.2.18 sha256:9513889ccdc4406297351ebeedf0f487e7f0c2b607a054756ab7
 package reals 0.1.4 sha256:ff4baa3e7e3e3c7e963f0d016fac9bfda77aea7fbc4105cd24ccb1773ed8786c registry foundation
 package tar 0.1.0 sha256:c872ccf30ca9d97bfb3c3e2fddca6be032ced1812220767a8cc76edf8f419ff7 registry foundation
 package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
-package ush.core 0.2.0 sha256:d72f06c64ab487b2313fb92e406b992db916867f5966ec1d3a15693fbbb2b8f7 path ../core
+package ush.core 0.2.0 sha256:4d7d2f807bd2d8636657277e6de83e05196f8ec68f06b2f1d1d8d11483cdc01e path ../core
 edge busservice dbus
 edge busservice linux
 edge busservice texts

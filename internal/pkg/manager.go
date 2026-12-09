@@ -191,6 +191,9 @@ func (m *Manager) Install(ctx context.Context, stdout, stderr io.Writer, args []
 				"-o", "Dpkg::Options::=--force-script-chrootless",
 				"-o", "Dpkg::Options::=--no-triggers",
 				"-o", "Dpkg::Options::=--force-depends",
+				"-o", "PackageManager::Configure=no",
+				"-o", "DPkg::ConfigurePending=false",
+				"-o", "APT::Immediate-Configure=false",
 				// In the dsh (dev) profile the caller keeps its real uid instead of
 				// mapping to 0, so dpkg's superuser check would abort the install.
 				// instdir/admindir already point at a user-writable pkgroot, so let
@@ -218,6 +221,15 @@ func (m *Manager) Install(ctx context.Context, stdout, stderr io.Writer, args []
 
 	if err := m.runApt(ctx, stdout, stderr, aptArgs...); err != nil {
 		return fmt.Errorf("pkg install: %w", err)
+	}
+
+	if m.pkgPrefix != "" {
+		if err := fs.RefreshUsrOverlays(m.pkgPrefix); err != nil {
+			ushlog.Warn("pkg: /usr overlays not refreshed before configure", "err", err)
+		}
+		if err := m.configurePending(ctx, stdout, stderr, m.pkgPrefix); err != nil {
+			return fmt.Errorf("pkg install: %w", err)
+		}
 	}
 
 	// Remove core glibc runtime files that apt may have installed into pkgroot
@@ -368,13 +380,23 @@ func (m *Manager) Fix(ctx context.Context, stdout, stderr io.Writer) error {
 
 // fixDirectDpkg runs dpkg --configure -a directly (no -o flags, dpkg doesn't accept them).
 func (m *Manager) fixDirectDpkg(ctx context.Context, stdout, stderr io.Writer) error {
-	args := []string{"--configure", "-a"}
+	if err := m.configurePending(ctx, stdout, stderr, "/"); err != nil {
+		return fmt.Errorf("pkg fix: %w", err)
+	}
+	fmt.Fprintln(stdout, "pkg: dpkg state repaired")
+	return nil
+}
+
+// configurePending runs dpkg --configure -a against the pkgroot database with
+// instdir as the install root.
+func (m *Manager) configurePending(ctx context.Context, stdout, stderr io.Writer, instdir string) error {
+	args := []string{"--configure", "-a", "--force-confdef", "--force-confold"}
 
 	if m.pkgPrefix != "" {
 		adminDir, err := ensurePkgAdminDir(m.pkgPrefix)
 		if err == nil {
 			args = append(args,
-				"--instdir=/",
+				"--instdir="+instdir,
 				"--admindir="+adminDir,
 				"--force-script-chrootless",
 				"--no-triggers",
@@ -410,6 +432,9 @@ func (m *Manager) fixDirectDpkg(ctx context.Context, stdout, stderr io.Writer) e
 		pathValue = filepath.Join(m.pkgPrefix, "usr", "sbin") + ":" +
 			filepath.Join(m.pkgPrefix, "usr", "bin") + ":" + pathValue
 	}
+	if aptBootstrapped(dpkgBin) {
+		pathValue = stagedExecDir + ":" + pathValue
+	}
 	if hookDir != "" {
 		pathValue = hookDir + ":" + pathValue
 	}
@@ -438,14 +463,8 @@ func (m *Manager) fixDirectDpkg(ctx context.Context, stdout, stderr io.Writer) e
 		env = append(env, "USH_PKG_PREFIX="+m.pkgPrefix)
 	}
 
-	toolsDir := os.Getenv("USH_TOOLS_DIR")
-	if toolsDir != "" && strings.HasPrefix(dpkgBin, toolsDir) {
-		ldPath := filepath.Join(toolsDir, "usr", "lib", arch.Triplet()) + ":" +
-			filepath.Join(toolsDir, "usr", "lib")
-		if existing := os.Getenv("LD_LIBRARY_PATH"); existing != "" {
-			ldPath += ":" + existing
-		}
-		env = append(env, "LD_LIBRARY_PATH="+ldPath)
+	if toolsDir := os.Getenv("USH_TOOLS_DIR"); toolsDir != "" && aptBootstrapped(dpkgBin) {
+		env = append(env, stagedToolsEnv(toolsDir)...)
 	}
 
 	cmd := exec.CommandContext(ctx, dpkgBin, args...)
@@ -453,12 +472,7 @@ func (m *Manager) fixDirectDpkg(ctx context.Context, stdout, stderr io.Writer) e
 	cmd.Stderr = newAptOutputFilter(stderr)
 	cmd.Env = env
 
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("pkg fix: %w", err)
-	}
-
-	fmt.Fprintln(stdout, "pkg: dpkg state repaired")
-	return nil
+	return cmd.Run()
 }
 
 // FixBroken runs apt-get install -f to resolve broken dependencies.
@@ -822,20 +836,8 @@ func (m *Manager) runApt(ctx context.Context, stdout, stderr io.Writer, args ...
 		// apt-get runs inside the guest namespace, where the staged libs are
 		// bind-mounted at /run/ush/exec/lib (blockPackageManagers). The host
 		// toolsDir path is not visible there, so the guest path must lead.
-		const guestExec = "/run/ush/exec"
-		guestLib := guestExec + "/lib"
-		toolsLib := filepath.Join(toolsDir, "usr", "lib", arch.Triplet())
-		toolsLib2 := filepath.Join(toolsDir, "usr", "lib")
-		existing := os.Getenv("LD_LIBRARY_PATH")
-		ldPath := guestLib + ":" + guestLib + "/" + arch.Triplet() + ":" + toolsLib + ":" + toolsLib2
-		if existing != "" {
-			ldPath += ":" + existing
-		}
-		env = append(env, "LD_LIBRARY_PATH="+ldPath)
-		// dpkg reads its architecture tables from DPKG_DATADIR; point it at the
-		// guest-staged copy so `dpkg --print-architecture` works and apt can
-		// determine the packaging system on the non-Debian guest.
-		env = append(env, "DPKG_DATADIR="+guestExec+"/share/dpkg")
+		const guestExec = stagedExecDir
+		env = append(env, stagedToolsEnv(toolsDir)...)
 		// Prepend the guest exec dir to PATH so dpkg finds its staged helpers
 		// (dpkg-deb, dpkg-split) and the no-op ldconfig stub during configure.
 		// Also prepend the RAW pkgroot bin dirs: a package's self-shipped helper
@@ -975,6 +977,21 @@ func findAptBin(name string) string {
 		}
 	}
 	return name // let the OS produce the error
+}
+
+const stagedExecDir = "/run/ush/exec"
+
+// stagedToolsEnv returns the library path and dpkg data dir for the apt and
+// dpkg binaries staged at stagedExecDir inside the guest, followed by the same
+// libraries under toolsDir for runs outside it.
+func stagedToolsEnv(toolsDir string) []string {
+	guestLib := stagedExecDir + "/lib"
+	ldPath := guestLib + ":" + guestLib + "/" + arch.Triplet() + ":" +
+		filepath.Join(toolsDir, "usr", "lib", arch.Triplet()) + ":" + filepath.Join(toolsDir, "usr", "lib")
+	if existing := os.Getenv("LD_LIBRARY_PATH"); existing != "" {
+		ldPath += ":" + existing
+	}
+	return []string{"LD_LIBRARY_PATH=" + ldPath, "DPKG_DATADIR=" + stagedExecDir + "/share/dpkg"}
 }
 
 func preloadShimEnv() (string, error) {
@@ -1434,7 +1451,7 @@ func riskRank(r ScriptRisk) int {
 // which keep their lists and state under aptStateDir.
 func aptBootstrapped(aptBin string) bool {
 	toolsDir := os.Getenv("USH_TOOLS_DIR")
-	return toolsDir != "" && (strings.HasPrefix(aptBin, toolsDir) || aptBin == "/run/ush/exec/apt-get")
+	return toolsDir != "" && (strings.HasPrefix(aptBin, toolsDir) || strings.HasPrefix(aptBin, stagedExecDir+"/"))
 }
 
 // adminDir is the dpkg database packages are installed into: the pkgroot's
@@ -1473,13 +1490,7 @@ func (m *Manager) dpkgQuery(args ...string) (string, error) {
 	cmd := exec.Command(findAptBin("dpkg-query"), append([]string{"--admindir=" + m.adminDir()}, args...)...)
 	env := cleanAptEnv()
 	if toolsDir := os.Getenv("USH_TOOLS_DIR"); toolsDir != "" {
-		guestLib := "/run/ush/exec/lib"
-		ldPath := guestLib + ":" + guestLib + "/" + arch.Triplet() + ":" +
-			filepath.Join(toolsDir, "usr", "lib", arch.Triplet()) + ":" + filepath.Join(toolsDir, "usr", "lib")
-		if existing := os.Getenv("LD_LIBRARY_PATH"); existing != "" {
-			ldPath += ":" + existing
-		}
-		env = append(env, "LD_LIBRARY_PATH="+ldPath, "DPKG_DATADIR=/run/ush/exec/share/dpkg")
+		env = append(env, stagedToolsEnv(toolsDir)...)
 	}
 	cmd.Env = env
 	out, err := cmd.Output()

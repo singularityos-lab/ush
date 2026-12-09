@@ -1,0 +1,21 @@
+package ush.core
+
+import texts
+
+test "the guarded program does not inherit the guard variables" {
+    const environment = "HOME=/home/a\0USH_GUARD_CHILD=1\0PATH=/usr/bin\0" +
+        "USH_GUARD_SOCK=/run/user/1/ush/ush-seccomp-guard-7.sock\0USH_SESSION_ID=s\0"
+    const kept = GuardedEnvironment(environment)
+    expect(kept == "HOME=/home/a\0PATH=/usr/bin\0USH_SESSION_ID=s\0")
+}
+
+test "the deletion guard hands only removals and renames" {
+    const calls = DeleteGuardCalls()
+    expect(texts.Join(calls, " ") == "unlink unlinkat rmdir rename renameat renameat2")
+    var index = 0
+    while index < calls.Len() {
+        const kind = CallKind(calls.At(index))
+        expect(kind == "delete" || kind == "rename")
+        index += 1
+    }
+}

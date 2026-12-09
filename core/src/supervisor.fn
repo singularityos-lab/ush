@@ -422,6 +422,7 @@ fn askBroker(verdict Verdict, session String) bool {
 }
 
 fn confirmDelete(program String, place String) bool {
+    if !EnsureBroker() return false
     var request = NewBrokerRequest("ConfirmDelete")
     request.App = text.Copy(program)
     request.Resource = text.Copy(place)
@@ -844,11 +845,15 @@ fn takeListener(listening i32, &shell i32) i32 {
     }
 }
 
+// Answers the guest's calls until process ends. When signals is a watch from
+// linux.WatchSignals, hangups and terminations arriving on it are passed on to
+// process and every other signal on it is dropped; -1 watches none.
 fn SuperviseUntilExit(
     listening i32,
     path String,
     settings SupervisorSettings,
-    process i32
+    process i32,
+    signals i32
 ) Result<linux.Ended, linux.Error> {
     const ending = linux.OpenProcess(process) else error {
         linux.CloseDescriptor(listening)
@@ -882,6 +887,9 @@ fn SuperviseUntilExit(
     discard poller.Watch(listening, 3)
     discard poller.Watch(ending, 4)
     discard poller.Watch(report.Reader, 2)
+    if signals >= 0 {
+        discard poller.Watch(signals, 5)
+    }
     var open = listening
     var pending = ""
     var guard = NewResourceGuard(process, guardInterval(), 100)
@@ -893,6 +901,10 @@ fn SuperviseUntilExit(
         }
         if ready.TimedOut continue
         if ready.Token == 4 break
+        if ready.Token == 5 {
+            forwardSignal(signals, process)
+            continue
+        }
         if ready.Token == 3 {
             discard poller.Forget(open)
             var shell = state.Settings.Shell
@@ -935,7 +947,34 @@ fn SuperviseUntilExit(
     linux.WaitFor(process)
 }
 
+fn forwardSignal(signals i32, process i32) void {
+    const arrived = linux.NextSignal(signals) else {
+        return
+    }
+    if arrived.Number == 1 || arrived.Number == 15 {
+        discard linux.Signal(process, arrived.Number)
+    }
+}
+
 fn HandToSupervisor(path String, developer bool) String {
+    handListener(path, NotifyRefusedCalls(developer), HandedCalls())
+}
+
+// The calls a host program under the deletion guard hands to its supervisor:
+// removals and renames, nothing else.
+fn DeleteGuardCalls() texts.List {
+    texts.Fields("unlink unlinkat rmdir rename renameat renameat2")
+}
+
+// Puts the calling process under the deletion guard and hands the listener to
+// the supervisor listening at path. The filter survives exec, so the caller
+// replaces itself with the guarded program next. io_uring is refused because
+// its requests would never reach the filter.
+fn EnterDeleteGuard(path String) String {
+    handListener(path, texts.Fields("io_uring_setup"), DeleteGuardCalls())
+}
+
+fn handListener(path String, refused texts.List, handed texts.List) String {
     match linux.ForbidNewPrivileges() {
         Ok: {}
         Err(error): {
@@ -946,8 +985,7 @@ fn HandToSupervisor(path String, developer bool) String {
         return "cannot dial the supervisor: " + linux.Describe(error)
     }
     var filter = linux.NewSeccompFilter()
-    refuseAll(&filter, NotifyRefusedCalls(developer))
-    const handed = HandedCalls()
+    refuseAll(&filter, refused)
     var index = 0
     while index < handed.Len() {
         match linux.SyscallNumber(handed.At(index)) {

@@ -21,6 +21,54 @@ fn BrokerAvailable() bool {
     true
 }
 
+// Makes sure the broker is running and reports whether it answers. The
+// systemd user unit is preferred where a user manager exists; otherwise the
+// broker is started directly in a session of its own, from PATH or next to
+// this executable. The broker binds its socket shortly after starting, so the
+// socket is polled for two seconds.
+fn EnsureBroker() bool {
+    if BrokerAvailable() return true
+    if !startBrokerUnit() || !BrokerAvailable() {
+        startBrokerDirect()
+    }
+    var tries = 0
+    while tries < 20 && !BrokerAvailable() {
+        linux.Pause(100)
+        tries += 1
+    }
+    BrokerAvailable()
+}
+
+fn startBrokerUnit() bool {
+    const systemctl = linux.FindProgram("systemctl")
+    if systemctl == "" return false
+    var program = linux.NewProgram(
+        systemctl,
+        ArgumentVector(texts.Fields("systemctl --user start ush-broker"))
+    )
+    program.Environment = linux.Environment()
+    const started = linux.Start(program) else {
+        return false
+    }
+    const ended = linux.WaitFor(started) else {
+        return false
+    }
+    ended.Code == 0 && ended.Signal == 0
+}
+
+fn startBrokerDirect() void {
+    var path = linux.FindProgram("ush-broker")
+    if path == "" {
+        path = ExecDir() + "/ush-broker"
+    }
+    var vector = texts.NewList()
+    vector.Append("ush-broker")
+    var program = linux.NewProgram(path, ArgumentVector(vector))
+    program.Environment = linux.Environment()
+    program.NewSession = true
+    discard linux.Start(program)
+}
+
 fn CallBroker(request BrokerRequest, milliseconds i64) Result<BrokerResponse, String> {
     const socket = BrokerSocketPath()
     const connection = linux.ConnectLocal(socket, DialMilliseconds()) else error {

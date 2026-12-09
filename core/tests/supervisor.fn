@@ -207,7 +207,8 @@ test "a guest hands its calls to the supervisor and gets the policy" {
         linux.CloseDescriptor(listening)
         linux.ExitNow(handedGuest(socket, share, outside))
     }
-    const ended = SuperviseUntilExit(listening, socket, testSettings(home, shares), guest) else {
+    const settings = testSettings(home, shares)
+    const ended = SuperviseUntilExit(listening, socket, settings, guest, -1) else {
         panic("cannot wait")
     }
     expect(ended.Code == 0)

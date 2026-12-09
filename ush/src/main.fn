@@ -13,6 +13,7 @@ fn main(args [String]) i32 {
     for value in args {
         arguments.Append(value + "")
     }
+    if core.IsGuardChild() return core.RunGuardChild(arguments)
     if noOpTool(core.BaseName(linux.InvokedAs())) return 0
     const tool = toolOf(arguments)
     if tool != "" return runTool(tool, toolArguments(arguments))
@@ -57,6 +58,7 @@ fn main(args [String]) i32 {
 fn runTool(tool String, arguments texts.List) i32 {
     if tool == "perm" return RunPerm(arguments)
     if tool == "--open-uri" return RunOpenURI(arguments)
+    if tool == "--guard" return core.RunGuard(arguments)
     if tool == "cpak" return RunCpak(arguments)
     if tool == "run" return core.RunInJail(arguments)
     if tool == "restart" return core.RunRestart()
@@ -86,6 +88,7 @@ fn toolOf(arguments texts.List) String {
     if invoked == "perm" || invoked == "cpak" || invoked == "run" return invoked
     if arguments.Len() >= 1 && arguments.At(0) == "perm" return "perm"
     if arguments.Len() >= 1 && arguments.At(0) == "--open-uri" return "--open-uri"
+    if arguments.Len() >= 1 && arguments.At(0) == "--guard" return "--guard"
     if arguments.Len() >= 1 && arguments.At(0) == "cpak" return "cpak"
     if arguments.Len() >= 1 && arguments.At(0) == "run" return "run"
     if arguments.Len() >= 2 && arguments.At(0) == "--bake-tools" {
@@ -251,6 +254,10 @@ fn runParent(
             Err(reason): core.Complain("ush: security: supervisor unavailable: " + reason + "\n")
         }
     }
+    if listening >= 0 && !core.EnsureBroker() {
+        const message = "security: broker unavailable - supervisor running in audit-only mode"
+        core.LogWarn(message, texts.NewList())
+    }
     const restartFile = core.RestartFilePath(runtime, session.Id)
     const developerFile = core.DeveloperFilePath(runtime, session.Id)
     discard linux.RemovePath(restartFile)
@@ -289,7 +296,7 @@ fn runParent(
             Shell = -1
             Shares = core.HostBackedShares(core.Variable("HOME"), false, config.ExtraBindMounts)
             Trusted = core.TrustedDevDirs(policy, false)
-        }, started.Process)
+        }, started.Process, -1)
     } else {
         core.WaitGuarded(started.Process)
     }

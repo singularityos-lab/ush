@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"golang.org/x/sys/unix"
+	"mvdan.cc/sh/v3/interp"
 
 	"github.com/singularityos-lab/ush/internal/config"
 	ushlog "github.com/singularityos-lab/ush/internal/log"
@@ -102,9 +103,20 @@ func runGuestShellMain(logLevel string) int {
 	}
 	storageDir := os.Getenv("USH_STORAGE_DIR")
 	defer applyGuestLayers(cfg, os.Getenv("HOME"), hostRuntimeDir(), storageDir)()
-	if err := runGuestShell(storageDir, os.Getenv("USH_SESSION_ID"), os.Getenv("HOME")); err != nil {
-		fmt.Fprintf(os.Stderr, "ush: %v\n", err)
-		return 1
+	err = runGuestShell(storageDir, os.Getenv("USH_SESSION_ID"), os.Getenv("HOME"))
+	return guestShellStatus(err)
+}
+
+// guestShellStatus turns what the guest shell returned into its exit status:
+// the status of the last command as a shell gives it, silently, or 1 with the
+// error printed when the shell itself failed.
+func guestShellStatus(err error) int {
+	if err == nil {
+		return 0
 	}
-	return 0
+	if status, ok := interp.IsExitStatus(err); ok {
+		return int(status)
+	}
+	fmt.Fprintf(os.Stderr, "ush: %v\n", err)
+	return 1
 }

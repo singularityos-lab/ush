@@ -676,15 +676,25 @@ func runParent(cfg *config.Config) error {
 		}
 	}
 
-	if err != nil {
-		if exitErr, ok := err.(*os.PathError); ok {
-			ushlog.Debug("ush: child exited", "err", exitErr)
-			return nil
+	return childStatus(err)
+}
+
+// childStatus passes the guest's exit status on as ush's own, as a shell does
+// for `ush -c` and scripts; a guest killed by a signal reports 128 plus it.
+func childStatus(err error) error {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		if err != nil {
+			ushlog.Debug("ush: child exited", "err", err)
 		}
-		// Non-zero exit status is normal for the shell (Ctrl+D, exit N, etc.)
 		return nil
 	}
-
+	if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return guestExit(128 + int(ws.Signal()))
+	}
+	if code := exitErr.ExitCode(); code > 0 {
+		return guestExit(code)
+	}
 	return nil
 }
 

@@ -166,6 +166,84 @@ fn commandOf(arguments texts.List) Result<String, String> {
     .Ok(content)
 }
 
+fn exportParentEnv(
+    config core.Config,
+    self String,
+    command String,
+    sessionId String,
+    user u32,
+    group u32,
+    runtime String
+) void {
+    discard linux.SetEnvironment(core.ExecutableVariable(), self)
+    discard linux.SetEnvironment("USH_CMD", command)
+    discard linux.SetEnvironment("USH_SESSION_ID", sessionId)
+    discard linux.SetEnvironment("USH_STORAGE_DIR", config.StorageDir)
+    discard linux.SetEnvironment("USH_LOG_LEVEL", config.LogLevel)
+    discard linux.SetEnvironment("USH_HOST_UID", format.U32(user))
+    discard linux.SetEnvironment("USH_HOST_GID", format.U32(group))
+    discard linux.SetEnvironment("USH_HOST_RUNTIME_DIR", runtime)
+    match linux.ReadLink("/proc/self/cwd") {
+        Ok(found): {
+            discard linux.SetEnvironment("USH_START_CWD", found)
+        }
+        Err(error): {}
+    }
+    const motd = match fs.ReadTextSync("/etc/ush/motd", 65536) {
+        Ok(found): found
+        Err(error): ""
+    }
+    if motd != "" {
+        discard linux.SetEnvironment("USH_MOTD", motd)
+    }
+}
+
+fn openSupervisorSocket(developer bool, notifySocket String) i32 {
+    discard linux.SetEnvironment("USH_NOTIF_SOCK", "")
+    if developer return -1
+    const listening = match core.ListenForGuest(notifySocket) {
+        Ok(found): {
+            discard linux.SetEnvironment("USH_NOTIF_SOCK", notifySocket)
+            found
+        }
+        Err(reason): {
+            core.Complain("ush: security: supervisor unavailable: " + reason + "\n")
+            - 1
+        }
+    }
+    if listening >= 0 && !core.EnsureBroker() {
+        const message = "security: broker unavailable - supervisor running in audit-only mode"
+        core.LogWarn(message, texts.NewList())
+    }
+    listening
+}
+
+fn finishParentExit(
+    self String,
+    developerFile String,
+    restartFile String,
+    arguments texts.List,
+    ended linux.Ended
+) i32 {
+    match core.SessionWanted(developerFile) {
+        Some(content): {
+            const wanted = match core.ParseDeveloperArguments(content) {
+                Some(found): found
+                None: copied(arguments)
+            }
+            return reexecuted(self, "dev", wanted)
+        }
+        None: {}
+    }
+    match core.SessionWanted(restartFile) {
+        Some(_): {
+            return reexecuted(self, core.Variable("USH_PROFILE"), copied(arguments))
+        }
+        None: {}
+    }
+    core.StatusOf(ended)
+}
+
 fn runParent(
     config core.Config,
     profile core.Profile,
@@ -179,6 +257,10 @@ fn runParent(
             core.Complain(profile.Name + ": " + reason + "\n")
             return 2
         }
+    }
+    core.TrySystemdScope(core.AppSlug(command), profile.Developer, self, arguments)
+    if command == "" && linux.IsTerminal(0) && !profile.Developer {
+        warnLandlockUnavailable()
     }
     if !core.MakeTree(config.StorageDir, 448) {
         core.Complain("ush: cannot create " + config.StorageDir + "\n")
@@ -205,27 +287,7 @@ fn runParent(
     if runtime == "" {
         runtime = "/run/user/" + format.U32(user)
     }
-    discard linux.SetEnvironment(core.ExecutableVariable(), self)
-    discard linux.SetEnvironment("USH_CMD", command)
-    discard linux.SetEnvironment("USH_SESSION_ID", session.Id)
-    discard linux.SetEnvironment("USH_STORAGE_DIR", config.StorageDir)
-    discard linux.SetEnvironment("USH_LOG_LEVEL", config.LogLevel)
-    discard linux.SetEnvironment("USH_HOST_UID", format.U32(user))
-    discard linux.SetEnvironment("USH_HOST_GID", format.U32(group))
-    discard linux.SetEnvironment("USH_HOST_RUNTIME_DIR", runtime)
-    match linux.ReadLink("/proc/self/cwd") {
-        Ok(found): {
-            discard linux.SetEnvironment("USH_START_CWD", found)
-        }
-        Err(error): {}
-    }
-    const motd = match fs.ReadTextSync("/etc/ush/motd", 65536) {
-        Ok(found): found
-        Err(error): ""
-    }
-    if motd != "" {
-        discard linux.SetEnvironment("USH_MOTD", motd)
-    }
+    exportParentEnv(config, self, command, session.Id, user, group, runtime)
     var name = core.Variable("USER")
     if name == "" {
         name = core.Variable("LOGNAME")
@@ -246,22 +308,8 @@ fn runParent(
         HostUser = user
         HostGroup = group
     }
-    var listening i32 = -1
     const notifySocket = core.NotifySocketPath(runtime, session.Id)
-    discard linux.SetEnvironment("USH_NOTIF_SOCK", "")
-    if !profile.Developer {
-        match core.ListenForGuest(notifySocket) {
-            Ok(found): {
-                listening = found
-                discard linux.SetEnvironment("USH_NOTIF_SOCK", notifySocket)
-            }
-            Err(reason): core.Complain("ush: security: supervisor unavailable: " + reason + "\n")
-        }
-    }
-    if listening >= 0 && !core.EnsureBroker() {
-        const message = "security: broker unavailable - supervisor running in audit-only mode"
-        core.LogWarn(message, texts.NewList())
-    }
+    const listening = openSupervisorSocket(profile.Developer, notifySocket)
     const restartFile = core.RestartFilePath(runtime, session.Id)
     const developerFile = core.DeveloperFilePath(runtime, session.Id)
     discard linux.RemovePath(restartFile)
@@ -273,7 +321,6 @@ fn runParent(
     const started = core.StartEntry(entry, self, vector)
 
     if started.Failure != "" {
-        core.Complain("ush: " + started.Failure + "\n")
         if started.Process > 0 {
             discard linux.Signal(started.Process, 9)
             discard linux.WaitFor(started.Process)
@@ -282,10 +329,20 @@ fn runParent(
             linux.CloseDescriptor(listening)
             discard linux.RemovePath(notifySocket)
         }
+        if core.OnSixKernel() {
+            core.SetSessionState(&session, "running")
+            const status = core.RunSixConfined(command)
+            core.SetSessionState(&session, "stopped")
+            return status
+        }
+        core.Complain("ush: " + started.Failure + "\n")
         core.SetSessionState(&session, "stopped")
         return 1
     }
     core.SetSessionState(&session, "running")
+    if profile.Developer {
+        core.HostCgroupDance()
+    }
     if network.Isolated && !network.Builtin {
         core.StartPasta(pasta, started.Process)
     }
@@ -309,23 +366,7 @@ fn runParent(
         return 1
     }
     core.SetSessionState(&session, "stopped")
-    match core.SessionWanted(developerFile) {
-        Some(content): {
-            const wanted = match core.ParseDeveloperArguments(content) {
-                Some(found): found
-                None: copied(arguments)
-            }
-            return reexecuted(self, "dev", wanted)
-        }
-        None: {}
-    }
-    match core.SessionWanted(restartFile) {
-        Some(content): {
-            return reexecuted(self, core.Variable("USH_PROFILE"), copied(arguments))
-        }
-        None: {}
-    }
-    core.StatusOf(ended)
+    finishParentExit(self, developerFile, restartFile, arguments, ended)
 }
 
 fn copied(list texts.List) texts.List {
@@ -368,7 +409,18 @@ fn developerAdmin(arguments texts.List) String {
     ""
 }
 
+fn warnLandlockUnavailable() void {
+    match linux.LandlockVersion() {
+        Ok(version): {
+            if version > 0 return
+        }
+        Err(error): {}
+    }
+    core.Complain(core.LandlockMissingWarning())
+}
+
 fn runDeveloperAdmin(verb String, storageDir String) i32 {
+    if core.BrokerAvailable() return runDeveloperAdminBroker(verb)
     const files = core.SystemPolicyFiles()
     if verb == "status" {
         const enabled = match core.EvaluateDeveloper(files, storageDir) {
@@ -390,6 +442,38 @@ fn runDeveloperAdmin(verb String, storageDir String) i32 {
             1
         }
     }
+}
+
+fn runDeveloperAdminBroker(verb String) i32 {
+    const limit = i64.From(core.DialMilliseconds()) else {
+        return 1
+    }
+    if verb == "status" {
+        const reply = core.CallBroker(core.NewBrokerRequest("DevShellStatus"), limit) else why {
+            core.Complain("dsh: " + why + "\n")
+            return 1
+        }
+        if reply.Error != "" {
+            core.Complain("dsh: " + reply.Error + "\n")
+            return 1
+        }
+        const enabled = if reply.Enabled { "true" } else { "false" }
+        discard io.WriteStdoutText("policy:  " + reply.Policy + "\n")
+        discard io.WriteStdoutText("enabled: " + enabled + "\n")
+        return 0
+    }
+    var request = core.NewBrokerRequest("SetDevShellEnabled")
+    request.Enable = verb == "enable"
+    const reply = core.CallBroker(request, limit) else why {
+        core.Complain("dsh: " + why + "\n")
+        return 1
+    }
+    if reply.Error != "" {
+        core.Complain("dsh: " + reply.Error + "\n")
+        return 1
+    }
+    discard io.WriteStdoutText("dsh: developer shell " + verb + "d\n")
+    0
 }
 
 

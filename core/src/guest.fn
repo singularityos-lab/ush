@@ -17,6 +17,7 @@ fn RunInitStage(config Config, arguments String) i32 {
     }
     const session = Variable("USH_SESSION_ID")
     const home = HomeDirectory()
+    const policy = LoadPolicy(PolicyPath(storage))
     const guest = GuestFs {
         Root = "/tmp/ush-root-" + session
         LayerDir = storage + "/layers"
@@ -25,6 +26,8 @@ fn RunInitStage(config Config, arguments String) i32 {
         HomeDir = text.Copy(home)
         ToolsDir = Variable("USH_TOOLS_DIR")
         UserToolsDir = UserToolsDir()
+        ExtraBinds = copyList(config.ExtraBindMounts)
+        TrustedDevDirs = TrustedDevDirs(policy, profile.Developer)
         Developer = profile.Developer
     }
     const failure = SetupGuest(guest)
@@ -36,6 +39,10 @@ fn RunInitStage(config Config, arguments String) i32 {
         ConfigureGuestNetwork()
     }
     EnterStartDirectory(home, Variable("USH_START_CWD"))
+    if profile.Developer {
+        SeedContainersConfig(home)
+        SeedSubIdDelegation()
+    }
     discard linux.SetEnvironment(StageVariable(), "shell")
     discard linux.SetEnvironment("USH_GUEST_INIT", format.U32(linux.Process()))
     const watch = match linux.WatchSignals("10 17") {
@@ -149,13 +156,20 @@ fn GuestStartDirectory(home String, start String) String {
 fn RunShellStage(command String, profile Profile) i32 {
     discard linux.SetEnvironment(StageVariable(), "")
     discard linux.SetEnvironment("SHELL", "/usr/bin/fnsh")
-    addGuestTools()
+    if !profile.Developer && Exists("/run/ush/exec/ush-chown-shim.so") {
+        discard linux.SetEnvironment("LD_PRELOAD", "/run/ush/exec/ush-chown-shim.so")
+        discard linux.SetEnvironment("USH_PRELOAD_IDENTITY", "root")
+    }
     const manager = NewPkgManager(Variable("USH_STORAGE_DIR"), Variable("USH_SESSION_ID"))
     if manager.Prefix != "" {
         AddPackagePaths(manager.Prefix, profile.Developer)
         discard linux.SetEnvironment("USH_PKG_PREFIX", manager.Prefix)
     }
     ApplyEnvironments()
+    addGuestTools()
+    if profile.Developer {
+        prependPath("/run/ush/bin")
+    }
     if !profile.Developer {
         const socket = Variable("USH_NOTIF_SOCK")
         if socket != "" {
@@ -170,28 +184,18 @@ fn RunShellStage(command String, profile Profile) i32 {
     if !profile.Developer {
         ConfineGuest(Variable("HOME"), Variable("XDG_RUNTIME_DIR"), Variable("USH_STORAGE_DIR"))
     }
-    if command != "" {
-        const compact = linux.FindProgram("fnsh-sh-compact")
-        if compact == "" {
-            Complain("ush: fnsh-sh-compact is not installed, cannot run -c\n")
-            return 127
-        }
-        var vector = texts.NewList()
-        vector.Append("sh")
-        vector.Append("-c")
-        vector.Append(text.Copy(command))
-        const failed = linux.Execute(compact, ArgumentVector(vector))
-        Complain("ush: cannot run fnsh-sh-compact: " + linux.Describe(failed) + "\n")
-        return 127
+    if command != "" return runCompactScript(command)
+    if !linux.IsTerminal(0) {
+        const script = ReadStdinText()
+        if script == "" return 0
+        return runCompactScript(script)
     }
     const fnsh = linux.FindProgram("fnsh")
     if fnsh == "" {
         Complain("ush: fnsh is not installed\n")
         return 127
     }
-    if linux.IsTerminal(0) {
-        PrintBanner(profile)
-    }
+    PrintBanner(profile)
     var vector = texts.NewList()
     vector.Append("fnsh")
     const failed = linux.Execute(fnsh, ArgumentVector(vector))
@@ -276,6 +280,10 @@ fn addGuestTools() void {
     if executable == "" return
     const folder = GuestToolsFolder(executable)
     if !IsDirectory(folder) return
+    prependPath(folder)
+}
+
+fn prependPath(folder String) void {
     const current = Variable("PATH")
     if current == "" {
         discard linux.SetEnvironment("PATH", folder + ":/usr/local/bin:/usr/bin:/bin")
@@ -300,7 +308,25 @@ fn PrintBanner(profile Profile) void {
     }
     discard io.WriteStdoutText("\n" + paint("1;34", "ush") + "  " + session + "\n")
     const install = paint("1", "pkg install <name>")
-    discard io.WriteStdoutText("  Use " + install + " to install software.\n\n")
+    const help = paint("1", "pkg help")
+    discard io.WriteStdoutText("  Use " + install + " to install software.\n")
+    discard io.WriteStdoutText("  Use " + help + " for the list of pkg commands.\n\n")
+    printModelNoticeOnce(Variable("HOME"))
+}
+
+fn printModelNoticeOnce(home String) void {
+    if home == "" return
+    const marker = home + "/.ush_intro_seen"
+    if Exists(marker) return
+    const headline = paint("33", "Your real files are safe by default.")
+    discard io.WriteStdoutText(
+        "\n  " + headline + " You can read your whole home, but\n" +
+        "  changes are saved inside the sandbox. To work on the real files in a folder,\n" +
+        "  run " + paint("1", "perm trust-dir") + " there, then " +
+        paint("1", "restart") + ".\n\n"
+    )
+    discard linux.WriteWhole(marker, bytes.FromText("1\n"))
+    discard linux.ChangeMode(marker, 384)
 }
 
 fn paint(code String, value String) String {

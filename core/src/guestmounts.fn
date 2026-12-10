@@ -1,0 +1,231 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.text
+import texts
+
+// Mounts fresh tmpfs over /var/log, /var/cache and /var/tmp when /var uses
+// an overlay so postinst scripts never hit EACCES on unmapped host owners.
+fn ensureVarWritable(target String) void {
+    const folders = texts.Fields("log cache tmp")
+    var index = 0
+    while index < folders.Len() {
+        const name = folders.At(index)
+        index += 1
+        const folder = target + "/" + name
+        if !MakeTree(folder, 493) continue
+        const options = if name == "tmp" { "mode=1777" } else { "mode=0755" }
+        discard mountTmpfs(folder, options)
+    }
+}
+
+// Seeds a tmpfs /var fallback with the host dpkg database and cleared
+// container trigger files so apt can run without touching the host.
+fn seedVarFallback(target String) void {
+    const folders = texts.Fields(
+        "lib lib/dpkg lib/apt lib/apt/lists cache cache/apt " +
+        "cache/apt/archives cache/apt/archives/partial log tmp run mail spool local opt"
+    )
+    var index = 0
+    while index < folders.Len() {
+        discard MakeTree(target + "/" + folders.At(index), 493)
+        index += 1
+    }
+    discard linux.ChangeMode(target + "/tmp", 1023)
+    if IsDirectory("/var/lib/dpkg") {
+        CopyContentsOver("/var/lib/dpkg", target + "/lib/dpkg")
+    }
+    clearVarTriggers(target + "/lib/dpkg/triggers")
+}
+
+fn clearVarTriggers(folder String) void {
+    const keep = texts.Fields("File Unincorp Lock")
+    const names = Names(folder)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if keep.Contains(name) continue
+        discard linux.WriteWhole(folder + "/" + name, bytes.FromText(""))
+    }
+}
+
+// Reports whether path is at or inside a user-trusted developer directory.
+fn isTrustedDevDir(guest GuestFs, path String) bool {
+    const clean = texts.CleanPath(path)
+    var index = 0
+    while index < guest.TrustedDevDirs.Len() {
+        const trusted = texts.CleanPath(guest.TrustedDevDirs.At(index))
+        index += 1
+        if clean == trusted || text.StartsWith(clean, trusted + "/") return true
+    }
+    false
+}
+
+fn overlayBaseKey(guest GuestFs, inside String) String {
+    var rel = text.Copy(inside)
+    if text.StartsWith(rel, guest.Root) {
+        rel = texts.Slice(rel, text.ByteLen(guest.Root), text.ByteLen(rel))
+    }
+    const replaced = texts.Replace(rel, "/", "_")
+    trimUnderscores(replaced)
+}
+
+fn trimUnderscores(value String) String {
+    var start u64 = 0
+    var end = text.ByteLen(value)
+    while start < end && texts.ByteAt(value, start) == 95 {
+        start += 1
+    }
+    while end > start && texts.ByteAt(value, end - 1) == 95 {
+        end -= 1
+    }
+    texts.Slice(value, start, end)
+}
+
+// Moves files a prior session wrote into a shared data dir's overlay back
+// onto the host directory, stripping executable bits and skipping whiteouts.
+fn migrateIsolatedWrites(guest GuestFs, host String, inside String) void {
+    const upper = guest.LayerDir + "/persistent/overlay/" +
+        overlayBaseKey(guest, inside) + "/upper"
+    if !IsDirectory(upper) return
+    migrateTree(upper, host)
+}
+
+fn migrateTree(upper String, host String) void {
+    const names = Names(upper)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const source = upper + "/" + name
+        const target = host + "/" + name
+        const kind = kindOf(source)
+        if kind == 8192 continue
+        if kind == 16384 {
+            if !Exists(target) {
+                discard MakeTree(target, modeOf(source))
+            }
+            migrateTree(source, target)
+            continue
+        }
+        if Exists(target) continue
+        const mode = modeOf(source)
+        match linux.Rename(source, target) {
+            Ok: {
+                if kind == 32768 && (mode & 73) != 0 {
+                    discard linux.ChangeMode(target, mode & (4095 - 73))
+                }
+            }
+            Err(error): {}
+        }
+    }
+}
+
+// Creates /home/<user> -> /var/home/<user> inside the guest when the home
+// lives under /var/home so scripts assuming /home keep working.
+fn aliasLegacyHome(guest GuestFs) void {
+    if !text.StartsWith(guest.HomeDir, "/var/home/") return
+    const base = BaseName(guest.HomeDir)
+    if base == "" return
+    const link = guest.at("/home/" + base)
+    if Exists(link) || IsLink(link) return
+    if !MakeTree(DirName(link), 493) return
+    discard linux.SymbolicLink(guest.HomeDir, link)
+}
+
+// Mounts explicit user-declared host:guest[:ro|rw|overlay] extra binds.
+fn applyExtraBinds(guest GuestFs) void {
+    var index = 0
+    while index < guest.ExtraBinds.Len() {
+        const spec = texts.Trim(guest.ExtraBinds.At(index))
+        index += 1
+        if spec == "" continue
+        applyOneExtraBind(guest, spec)
+    }
+}
+
+fn applyOneExtraBind(guest GuestFs, spec String) void {
+    const parts = texts.Split(spec, 58)
+    if parts.Len() < 2 return
+    const source = parts.At(0)
+    const guestPath = parts.At(1)
+    if source == "" || guestPath == "" || !Exists(source) return
+    var mode = "default"
+    if parts.Len() >= 3 && parts.At(2) != "" && parts.At(2) != "overlay" {
+        mode = text.Copy(parts.At(2))
+    }
+    const target = guest.at(guestPath)
+    if IsDirectory(source) {
+        applyExtraDir(guest, source, target, mode)
+        return
+    }
+    const readOnly = mode != "rw"
+    if !MakeTree(DirName(target), 493) return
+    if !Touch(target) return
+    discard Bind(source, target, readOnly)
+}
+
+fn applyExtraDir(guest GuestFs, source String, target String, mode String) void {
+    if !MakeTree(target, 493) return
+    if mode == "rw" {
+        discard Bind(source, target, false)
+        return
+    }
+    if mode == "ro" {
+        discard Bind(source, target, true)
+        return
+    }
+    const key = overlayBaseKey(guest, target)
+    if overlayOnto(guest.LayerDir + "/persistent/overlay/" + key, source, target) return
+    discard Bind(source, target, true)
+}
+
+// Binds every user-confirmed trusted developer directory read-write straight
+// from the host so builds, tests and git commits work directly on host files.
+fn bindTrustedDevDirs(guest GuestFs) void {
+    var index = 0
+    while index < guest.TrustedDevDirs.Len() {
+        const source = texts.CleanPath(guest.TrustedDevDirs.At(index))
+        index += 1
+        if source == "" || !IsDirectory(source) continue
+        const target = guest.at(source)
+        if !MakeTree(target, 493) continue
+        discard Bind(source, target, false)
+    }
+}
+
+// Binds an absolute WAYLAND_DISPLAY socket (such as /run/singularity/wayland-0)
+// into the guest so GUI programs launched from ush or dsh reach the compositor.
+fn bindAbsoluteWayland(guest GuestFs) void {
+    const socket = Variable("WAYLAND_DISPLAY")
+    if !text.StartsWith(socket, "/") return
+    if kindOf(socket) != 49152 return
+    const target = guest.at(socket)
+    if !MakeTree(DirName(target), 493) return
+    if !Touch(target) return
+    discard Bind(socket, target, false)
+}
+
+// Exposes /tmp/leafs-pasted into the guest so pasted clipboard files remain
+// reachable across the mount namespace boundary.
+fn bindPastedFiles(guest GuestFs) void {
+    const source = "/tmp/leafs-pasted"
+    if !MakeTree(source, 448) return
+    const target = guest.at(source)
+    if !MakeTree(target, 448) return
+    discard Bind(source, target, false)
+}
+
+// Exposes ush as /run/ush/bin/bwrap inside dsh so bubblewrap installed into
+// the package layer runs through the ambient-capability clearing shim.
+fn shimBwrap(guest GuestFs) void {
+    if !guest.Developer return
+    const self = HostExecutable()
+    if self == "" return
+    const target = guest.at("/run/ush/bin/bwrap")
+    if !MakeTree(DirName(target), 493) return
+    if !Touch(target) return
+    discard Bind(self, target, true)
+}

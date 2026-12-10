@@ -1,0 +1,16 @@
+package ush.core
+
+test "max mapped id picks highest container id" {
+    const sample = "         0       1001          1\n" +
+        "         1     165536      65536\n"
+    expect(MaxMappedId(sample) == 65536)
+    expect(MaxMappedId("") == -1)
+    expect(MaxMappedId("bad line\n") == -1)
+}
+
+test "app slug and unit sanitization" {
+    expect(AppSlug("") == "shell")
+    expect(AppSlug("/usr/bin/code --wait") == "code")
+    expect(SanitizeUnit("my app/1.0") == "my-app-1-0")
+    expect(SanitizeUnit("---") == "app")
+}

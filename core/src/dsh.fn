@@ -1,0 +1,319 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.text
+import texts
+
+// Moves every process in our delegated cgroup v2 scope into an init leaf
+// and enables the available controllers in subtree_control so nested
+// rootless containers inside dsh can create their own cgroups.
+fn HostCgroupDance() void {
+    const scope = selfCgroupScope()
+    if scope == "" return
+    const leaf = scope + "/init"
+    if !MakeTree(leaf, 493) return
+    const controllers = cgroupControllers(scope)
+    var attempt = 0
+    while attempt < 10 {
+        moveScopeProcesses(scope, leaf)
+        if controllers == "" return
+        match linux.WriteWhole(scope + "/cgroup.subtree_control", bytes.FromText(controllers)) {
+            Ok: {
+                return
+            }
+            Err(error): {}
+        }
+        linux.Pause(80)
+        attempt += 1
+    }
+}
+
+fn selfCgroupScope() String {
+    const raw = fs.ReadTextSync("/proc/self/cgroup", 65536) else {
+        return ""
+    }
+    const split = texts.Cut(texts.Trim(raw), "::")
+    if !split.Found return ""
+    const relative = texts.Trim(split.After)
+    if relative == "" || relative == "/" return ""
+    "/sys/fs/cgroup" + relative
+}
+
+fn cgroupControllers(scope String) String {
+    const raw = fs.ReadTextSync(scope + "/cgroup.controllers", 65536) else {
+        return ""
+    }
+    const names = texts.Fields(texts.Trim(raw))
+    var parts = texts.NewList()
+    var index = 0
+    while index < names.Len() {
+        parts.Append("+" + names.At(index))
+        index += 1
+    }
+    texts.Join(parts, " ")
+}
+
+fn moveScopeProcesses(scope String, leaf String) void {
+    var pass = 0
+    while pass < 50 {
+        const raw = fs.ReadTextSync(scope + "/cgroup.procs", 262144) else {
+            return
+        }
+        const pids = texts.Fields(raw)
+        if pids.Len() == 0 return
+        var index = 0
+        while index < pids.Len() {
+            const line = pids.At(index) + "\n"
+            discard linux.WriteWhole(leaf + "/cgroup.procs", bytes.FromText(line))
+            index += 1
+        }
+        pass += 1
+    }
+}
+
+// Seeds rootless container configuration inside the dsh home so podman and
+// distrobox work out of the box without editing host /etc/containers.
+fn SeedContainersConfig(home String) void {
+    var base = text.Copy(home)
+    if base == "" {
+        base = Variable("HOME")
+    }
+    if base == "" return
+    const folder = base + "/.config/containers"
+    if !MakeTree(folder, 493) return
+    const policy = folder + "/policy.json"
+    if !Exists(policy) {
+        const body = "{\"default\":[{\"type\":\"insecureAcceptAnything\"}]}\n"
+        discard linux.WriteWhole(policy, bytes.FromText(body))
+    }
+    const registries = folder + "/registries.conf"
+    if !Exists(registries) {
+        const body = "unqualified-search-registries = " +
+            "[\"docker.io\", \"registry.fedoraproject.org\", \"quay.io\"]\n"
+        discard linux.WriteWhole(registries, bytes.FromText(body))
+    }
+    const engine = "[containers]\nnetns = \"host\"\n\n" +
+        "[engine]\ncgroup_manager = \"cgroupfs\"\nevents_logger = \"file\"\n"
+    discard linux.WriteWhole(folder + "/containers.conf", bytes.FromText(engine))
+    const storage = "[storage]\ndriver = \"overlay\"\n\n" +
+        "[storage.options.overlay]\nmount_program = \"\"\n"
+    discard linux.WriteWhole(folder + "/storage.conf", bytes.FromText(storage))
+}
+
+// Rewrites the guest /etc/subuid and /etc/subgid to delegate the slice of
+// mapped ids above the user's own id for nested rootless containers.
+fn SeedSubIdDelegation() void {
+    var name = Variable("USER")
+    if name == "" {
+        name = Variable("LOGNAME")
+    }
+    if name == "" {
+        name = format.U32(linux.UserId())
+    }
+    writeSubIdFile("/etc/subuid", "/proc/self/uid_map", name, i64.From(linux.UserId()))
+    writeSubIdFile("/etc/subgid", "/proc/self/gid_map", name, i64.From(linux.GroupId()))
+}
+
+fn writeSubIdFile(target String, mapPath String, name String, ownId i64) void {
+    const content = fs.ReadTextSync(mapPath, 65536) else {
+        return
+    }
+    const highest = MaxMappedId(content)
+    if highest <= ownId return
+    const line = name + ":" + format.I64(ownId + 1) + ":" +
+        format.I64(highest - ownId) + "\n"
+    discard linux.WriteWhole(target, bytes.FromText(line))
+}
+
+// Returns the highest container id mapped in a /proc/<pid>/{uid,gid}_map
+// text, or -1 when no valid mapping line is present.
+fn MaxMappedId(content String) i64 {
+    const lines = texts.Lines(content)
+    var highest i64 = -1
+    var index = 0
+    while index < lines.Len() {
+        const fields = texts.Fields(lines.At(index))
+        index += 1
+        if fields.Len() != 3 continue
+        const start = parseIdNumber(fields.At(0)) else {
+            continue
+        }
+        const size = parseIdNumber(fields.At(2)) else {
+            continue
+        }
+        if size <= 0 continue
+        const end = start + size - 1
+        if end > highest {
+            highest = end
+        }
+    }
+    highest
+}
+
+fn parseIdNumber(value String) Result<i64, String> {
+    const length = text.ByteLen(value)
+    if length == 0 return .Err("empty")
+    var total i64 = 0
+    var index u64 = 0
+    while index < length {
+        const digit = texts.ByteAt(value, index)
+        if digit < 48 || digit > 57 return .Err("not a number")
+        const step = i64.From(digit - 48) else {
+            return .Err("overflow")
+        }
+        total = total * 10 + step
+        index += 1
+    }
+    .Ok(total)
+}
+
+// Derives a short app slug for a systemd scope unit from a -c command.
+fn AppSlug(command String) String {
+    const fields = texts.Fields(command)
+    if fields.Len() == 0 return "shell"
+    const base = BaseName(fields.At(0))
+    if base == "" return "shell"
+    base
+}
+
+// Reduces an app slug to characters allowed in a systemd unit name.
+fn SanitizeUnit(value String) String {
+    var out = ""
+    const length = text.ByteLen(value)
+    var index u64 = 0
+    while index < length {
+        const ch = texts.ByteAt(value, index)
+        index += 1
+        if isUnitChar(ch) {
+            out = out + texts.Slice(value, index - 1, index)
+            continue
+        }
+        out = out + "-"
+    }
+    var trimmed = trimDashes(out)
+    if trimmed == "" return "app"
+    if text.ByteLen(trimmed) > 40 {
+        trimmed = texts.Slice(trimmed, 0, 40)
+    }
+    trimmed
+}
+
+fn isUnitChar(ch u64) bool {
+    if ch >= 97 && ch <= 122 return true
+    if ch >= 65 && ch <= 90 return true
+    if ch >= 48 && ch <= 57 return true
+    ch == 45 || ch == 95
+}
+
+fn trimDashes(value String) String {
+    var start u64 = 0
+    var end = text.ByteLen(value)
+    while start < end && texts.ByteAt(value, start) == 45 {
+        start += 1
+    }
+    while end > start && texts.ByteAt(value, end - 1) == 45 {
+        end -= 1
+    }
+    texts.Slice(value, start, end)
+}
+
+// Relaunches ush inside a transient systemd user scope when a user manager
+// is active. Returns immediately when already scoped or unavailable.
+fn TrySystemdScope(
+    slug String,
+    developer bool,
+    self String,
+    arguments texts.List
+) void {
+    if Variable("USH_IN_SCOPE") == "1" return
+    const runner = linux.FindProgram("systemd-run")
+    if runner == "" return
+    const runtime = Variable("XDG_RUNTIME_DIR")
+    if runtime == "" || !Exists(runtime + "/systemd/private") return
+    const unit = "app-ush-" + SanitizeUnit(slug) + "-" + format.U32(linux.Process())
+    var argv = texts.NewList()
+    argv.Append("systemd-run")
+    argv.Append("--user")
+    argv.Append("--scope")
+    argv.Append("--quiet")
+    argv.Append("--collect")
+    argv.Append("--unit=" + unit)
+    argv.Append("--description=USH app: " + slug)
+    if developer {
+        argv.Append("--property=Delegate=yes")
+    }
+    argv.Append("--")
+    argv.Append(text.Copy(self))
+    var index = 0
+    while index < arguments.Len() {
+        argv.Append(text.Copy(arguments.At(index)))
+        index += 1
+    }
+    const environment = linux.Environment() + "USH_IN_SCOPE=1\0"
+    discard linux.ExecuteWith(runner, ArgumentVector(argv), environment)
+}
+
+// Reports whether ush is running on the SIX kernel compatibility layer.
+fn OnSixKernel() bool {
+    const version = fs.ReadTextSync("/proc/sys/kernel/version", 4096) else {
+        return false
+    }
+    text.StartsWith(texts.Trim(version), "SIX ")
+}
+
+// Runs the guest shell in the current process when SIX enforces containment
+// directly and refuses namespace creation.
+fn RunSixConfined(command String) i32 {
+    if command != "" return runCompactScript(command)
+    if !linux.IsTerminal(0) {
+        const script = ReadStdinText()
+        if script == "" return 0
+        return runCompactScript(script)
+    }
+    Complain("ush: running under SIX confinement, without the ush sandbox\n")
+    const fnsh = linux.FindProgram("fnsh")
+    if fnsh == "" {
+        Complain("ush: fnsh is not installed\n")
+        return 127
+    }
+    var vector = texts.NewList()
+    vector.Append("fnsh")
+    const failed = linux.Execute(fnsh, ArgumentVector(vector))
+    Complain("ush: cannot run fnsh: " + linux.Describe(failed) + "\n")
+    127
+}
+
+fn runCompactScript(script String) i32 {
+    const compact = linux.FindProgram("fnsh-sh-compact")
+    if compact == "" {
+        Complain("ush: fnsh-sh-compact is not installed, cannot run -c\n")
+        return 127
+    }
+    var vector = texts.NewList()
+    vector.Append("sh")
+    vector.Append("-c")
+    vector.Append(text.Copy(script))
+    const failed = linux.Execute(compact, ArgumentVector(vector))
+    Complain("ush: cannot run fnsh-sh-compact: " + linux.Describe(failed) + "\n")
+    127
+}
+
+// Reads standard input to end-of-file for piped script invocations.
+fn ReadStdinText() String {
+    var collected = ""
+    while true {
+        const chunk = linux.ReadSome(0, 65536) else {
+            return collected
+        }
+        const piece = chunk.Text() else {
+            return collected
+        }
+        if text.ByteLen(piece) == 0 return collected
+        collected = collected + piece
+        if text.ByteLen(collected) > 16777216 return collected
+    }
+    collected
+}

@@ -14,6 +14,8 @@ struct GuestFs {
     HomeDir String
     ToolsDir String
     UserToolsDir String
+    ExtraBinds texts.List
+    TrustedDevDirs texts.List
     Developer bool
 
     fn at(self, path String) String {
@@ -23,7 +25,8 @@ struct GuestFs {
 
 fn SetupGuest(guest GuestFs) String {
     const steps = texts.Fields(
-        "dirs private tmp systemd system etc var home pkg usr devices runtime exec pivot"
+        "dirs private tmp systemd system etc var home alias pkg usr extra trusted " +
+        "devices runtime wayland pasted bwrap exec pivot"
     )
     var index = 0
     while index < steps.Len() {
@@ -51,9 +54,21 @@ fn guestStep(guest GuestFs, step String) String {
 }
 
 fn guestLateStep(guest GuestFs, step String) String {
+    if step == "alias" {
+        aliasLegacyHome(guest)
+        return ""
+    }
     if step == "pkg" return guestPkgLayer(guest)
     if step == "usr" {
         guestBash(guest, guestUsr(guest))
+        return ""
+    }
+    if step == "extra" {
+        applyExtraBinds(guest)
+        return ""
+    }
+    if step == "trusted" {
+        bindTrustedDevDirs(guest)
         return ""
     }
     if step == "devices" {
@@ -61,6 +76,18 @@ fn guestLateStep(guest GuestFs, step String) String {
         return ""
     }
     if step == "runtime" return guestRuntime(guest)
+    if step == "wayland" {
+        bindAbsoluteWayland(guest)
+        return ""
+    }
+    if step == "pasted" {
+        bindPastedFiles(guest)
+        return ""
+    }
+    if step == "bwrap" {
+        shimBwrap(guest)
+        return ""
+    }
     if step == "exec" return guestExec(guest)
     if step == "pivot" return guestPivot(guest)
     "unknown step"
@@ -233,18 +260,13 @@ fn fixResolver(path String) void {
 fn guestVar(guest GuestFs) String {
     const target = guest.at("/var")
     if overlayOnto(guest.LayerDir + "/persistent/var", "/var", target) {
+        ensureVarWritable(target)
         bindLiveVar(target)
         return ""
     }
     const made = mountTmpfs(target, "mode=755")
     if made != "" return made
-    const folders = texts.Fields("lib cache log tmp run mail spool local opt")
-    var index = 0
-    while index < folders.Len() {
-        discard MakeTree(target + "/" + folders.At(index), 493)
-        index += 1
-    }
-    discard linux.ChangeMode(target + "/tmp", 1023)
+    seedVarFallback(target)
     bindLiveVar(target)
     ""
 }
@@ -290,9 +312,11 @@ fn guestHome(guest GuestFs) String {
         if text.StartsWith(entry, ".") continue
         const source = guest.HomeDir + "/" + entry
         if !IsDirectory(source) continue
+        if isTrustedDevDir(guest, source) continue
         const inside = target + "/" + entry
         discard MakeTree(inside, 493)
         if guest.Developer && sharedData(entry) {
+            migrateIsolatedWrites(guest, source, inside)
             match Bind(source, inside, false) {
                 Ok: {}
                 Err(error): {
@@ -301,7 +325,7 @@ fn guestHome(guest GuestFs) String {
             }
             continue
         }
-        const key = texts.Replace(text.Copy(texts.Trim(guest.HomeDir + "/" + entry)), "/", "_")
+        const key = overlayBaseKey(guest, inside)
         if overlayOnto(guest.LayerDir + "/persistent/overlay/" + key, source, inside) continue
         discard Bind(source, inside, true)
     }

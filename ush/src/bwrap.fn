@@ -41,7 +41,7 @@ fn guestBwrap(tools String) String {
     while index < folders.Len() {
         const folder = folders.At(index)
         index += 1
-        if folder == "" || folder == tools continue
+        if folder == "" || folder == tools || folder == "/run/ush/bin" continue
         const candidate = folder + "/bwrap"
         if runnableFile(candidate) && !linux.SameFile(candidate, "/proc/self/exe") {
             return candidate

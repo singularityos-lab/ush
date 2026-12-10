@@ -1,0 +1,239 @@
+package ush.core
+
+import linux
+import std.format
+import std.io
+import std.text
+import texts
+
+// The commands a guest session answers itself instead of running the program
+// of that name: the package tools it must not reach directly, systemctl kept
+// to the user manager, the Singularity Guard clients and the programs that
+// need adapting to the user namespace.
+fn GuestBuiltinNames() texts.List {
+    texts.Fields(
+        "apt apt-get apt-cache apt-mark dpkg dpkg-reconfigure systemctl " +
+        "scan guard quarantine code git"
+    )
+}
+
+fn IsGuestBuiltin(name String) bool {
+    GuestBuiltinNames().Contains(name)
+}
+
+fn RunGuestBuiltin(name String, arguments texts.List) i32 {
+    const packaging = Variable("USH_FAKE_ROOT") == "1"
+    if blockedPackageTool(name) && packaging return runProgram(name, arguments, "")
+    if blockedPackageTool(name) {
+        Complain("USH: '" + name + "' is not available directly.\n")
+        Complain("use 'pkg' to manage packages.\n")
+        return 127
+    }
+    if name == "systemctl" return runProgram(name, userScoped(arguments), "")
+    if name == "scan" return runScan(arguments)
+    if name == "quarantine" return runQuarantine(arguments)
+    if name == "guard" return runGuard(arguments)
+    if name == "code" return runProgram(name, vscodeArguments(arguments), "")
+    runProgram(name, arguments, "root")
+}
+
+fn blockedPackageTool(name String) bool {
+    texts.Fields("apt apt-get apt-cache apt-mark dpkg dpkg-reconfigure").Contains(name)
+}
+
+fn userScoped(arguments texts.List) texts.List {
+    if arguments.Contains("--user") || arguments.Contains("--system") {
+        return copyList(arguments)
+    }
+    if arguments.Contains("--global") return copyList(arguments)
+    var scoped = texts.NewList()
+    scoped.Append("--user")
+    var index = 0
+    while index < arguments.Len() {
+        scoped.Append(text.Copy(arguments.At(index)))
+        index += 1
+    }
+    scoped
+}
+
+fn vscodeArguments(arguments texts.List) texts.List {
+    if arguments.Contains("tunnel") || arguments.Contains("serve-web") {
+        return copyList(arguments)
+    }
+    var adapted = copyList(arguments)
+    if !hasOption(arguments, "--no-sandbox") {
+        adapted.Append("--no-sandbox")
+    }
+    if hasOption(arguments, "--user-data-dir") || hasOption(arguments, "--file-write") {
+        return adapted
+    }
+    const home = Variable("HOME")
+    if home != "" {
+        adapted.Append("--user-data-dir=" + home + "/.local/share/ush/vscode-user-data")
+    }
+    adapted
+}
+
+fn hasOption(arguments texts.List, option String) bool {
+    var index = 0
+    while index < arguments.Len() {
+        const argument = arguments.At(index)
+        index += 1
+        if argument == option return true
+        if text.StartsWith(argument, option + "=") return true
+    }
+    false
+}
+
+// Finds the real program of that name, skipping the folder of guest tools
+// so a builtin never runs itself again.
+fn RealProgram(name String) String {
+    var skipped = ""
+    const executable = HostExecutable()
+    if executable != "" {
+        skipped = GuestToolsFolder(executable)
+    }
+    const folders = texts.Split(Variable("PATH"), 58)
+    var index = 0
+    while index < folders.Len() {
+        const folder = folders.At(index)
+        index += 1
+        if folder == "" || folder == skipped continue
+        const candidate = folder + "/" + name
+        if Exists(candidate) && !IsDirectory(candidate) return candidate
+    }
+    ""
+}
+
+fn runProgram(name String, arguments texts.List, identity String) i32 {
+    const path = RealProgram(name)
+    if path == "" {
+        Complain(name + ": command not found\n")
+        return 127
+    }
+    var vector = texts.NewList()
+    vector.Append(text.Copy(name))
+    var index = 0
+    while index < arguments.Len() {
+        vector.Append(text.Copy(arguments.At(index)))
+        index += 1
+    }
+    if identity != "" {
+        discard linux.SetEnvironment("USH_PRELOAD_IDENTITY", identity)
+    }
+    const failed = linux.Execute(path, ArgumentVector(vector))
+    Complain(name + ": " + linux.Describe(failed) + "\n")
+    127
+}
+
+fn printGuardOutput(output String) void {
+    const shown = texts.Trim(output)
+    if shown == "" return
+    discard io.WriteStdoutText(shown + "\n")
+}
+
+fn runScan(arguments texts.List) i32 {
+    if arguments.Len() == 0 {
+        Complain("usage: scan <path> [path...]\n")
+        return 2
+    }
+    match CallGuard("scan", arguments) {
+        None: {
+            Complain("scan: Singularity Guard (singd) is not running.\n")
+            69
+        }
+        Some(called): match called {
+            Err(reason): {
+                Complain("scan: " + reason + "\n")
+                1
+            }
+            Ok(reply): {
+                printGuardOutput(reply.Output)
+                if reply.Ok return 0
+                if reply.Error != "" {
+                    Complain("scan: " + reply.Error + "\n")
+                }
+                1
+            }
+        }
+    }
+}
+
+fn runQuarantine(arguments texts.List) i32 {
+    var request = copyList(arguments)
+    if request.Len() == 0 {
+        request.Append("list")
+    }
+    match CallGuard("quarantine", request) {
+        None: {
+            Complain("quarantine: Singularity Guard (singd) is not running.\n")
+            69
+        }
+        Some(called): match called {
+            Err(reason): {
+                Complain("quarantine: " + reason + "\n")
+                1
+            }
+            Ok(reply): {
+                printGuardOutput(reply.Output)
+                if reply.Ok return 0
+                1
+            }
+        }
+    }
+}
+
+fn runGuard(arguments texts.List) i32 {
+    var command = "status"
+    if arguments.Len() > 0 {
+        command = text.Copy(arguments.At(0))
+    }
+    if command == "help" || command == "--help" || command == "-h" {
+        discard io.WriteStdoutText("usage: guard status\n")
+        return 0
+    }
+    if command != "status" {
+        Complain("guard: unknown subcommand \"" + command + "\" (try 'guard status')\n")
+        return 2
+    }
+    printLandlockStatus()
+    if !GuardAvailable() {
+        discard io.WriteStdoutText("singd:      not running\n")
+        return 0
+    }
+    var rest = texts.NewList()
+    var index = 1
+    while index < arguments.Len() {
+        rest.Append(text.Copy(arguments.At(index)))
+        index += 1
+    }
+    match CallGuard("status", rest) {
+        None: {
+            discard io.WriteStdoutText("singd:      not running\n")
+        }
+        Some(called): match called {
+            Err(reason): {
+                discard io.WriteStdoutText("singd:      error (" + reason + ")\n")
+            }
+            Ok(reply): {
+                printGuardOutput(reply.Output)
+            }
+        }
+    }
+    0
+}
+
+fn printLandlockStatus() void {
+    match linux.LandlockVersion() {
+        Ok(version): {
+            if version > 0 {
+                const line = "Landlock:   active (ABI v" + format.I32(version) + ")\n"
+                discard io.WriteStdoutText(line)
+                return
+            }
+        }
+        Err(problem): {}
+    }
+    const missing = "Landlock:   UNAVAILABLE, kernel lacks CONFIG_SECURITY_LANDLOCK\n"
+    discard io.WriteStdoutText(missing)
+}

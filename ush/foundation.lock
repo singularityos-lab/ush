@@ -8,7 +8,7 @@ package flate 0.1.1 sha256:f670de26aafe0de584df875ce61570b9b48595ad9c57fe83b0854
 package linux 0.2.19 sha256:ec76f13bc0601bd716bfaeab5e075a06958fec02fbf55f048a7b74baabbb1e93 registry foundation
 package tar 0.1.0 sha256:c872ccf30ca9d97bfb3c3e2fddca6be032ced1812220767a8cc76edf8f419ff7 registry foundation
 package texts 0.1.13 sha256:ab79182f14549ba1a68f6a2b6538d8a146d5d1ae2da0faaadceecc5fdee9231f registry foundation
-package ush.core 0.2.0 sha256:931f9149cee65cfd3cd23e3466e2f8d6f738c664a531dc49dde168bb5a46ec2c path ../core
+package ush.core 0.2.0 sha256:555906be7294118c249c4229b907761af5f9a833cd5fc859102bc796b39a226a path ../core
 package xml 0.1.0 sha256:1422e0ddb2ab93cb6401043f2721a8b469820cde75a13f132e8fefa0cfa1e640 registry foundation
 package zip 0.1.0 sha256:284761ee6715f450667e2dbac89555fe3c86f6644b872740c7db8718d71a91d4 registry foundation
 edge crypto texts

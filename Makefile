@@ -36,7 +36,7 @@ install: build
 	@ln -sf $(BINARY_USH) $(INSTALL_DIR)/dsh
 	@echo "  link the guest commands to ush in $(INSTALL_DIR)/../lib/ush/bin"
 	@mkdir -p $(INSTALL_DIR)/../lib/ush/bin
-	@for tool in perm cpak run restart dsh bwrap; do ln -sf $(INSTALL_DIR)/$(BINARY_USH) $(INSTALL_DIR)/../lib/ush/bin/$$tool; done
+	@for tool in perm cpak run restart dsh bwrap pkg apt apt-get apt-cache apt-mark dpkg dpkg-reconfigure systemctl scan guard quarantine code git; do ln -sf $(INSTALL_DIR)/$(BINARY_USH) $(INSTALL_DIR)/../lib/ush/bin/$$tool; done
 	@echo "  install prebuilt LD_PRELOAD shim to $(INSTALL_DIR)/../lib/ush"
 	@mkdir -p $(INSTALL_DIR)/../lib/ush
 	@install -m 644 $(SHIM_SO) $(INSTALL_DIR)/../lib/ush/ush-chown-shim.so

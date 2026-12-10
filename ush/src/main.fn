@@ -65,6 +65,9 @@ fn runTool(tool String, arguments texts.List) i32 {
     if tool == "become-dsh" return core.RunBecomeDeveloper(arguments)
     if tool == "--bake-tools" return bakeTools(arguments)
     if tool == "pkg" return RunPkg(arguments)
+    if tool == "builtin" {
+        return core.RunGuestBuiltin(core.BaseName(linux.InvokedAs()), arguments)
+    }
     RunBwrap(arguments)
 }
 
@@ -78,6 +81,7 @@ fn guestTool(invoked String) String {
     if invoked == "dsh" return "become-dsh"
     if invoked == "bwrap" return "bwrap"
     if invoked == "pkg" return "pkg"
+    if core.IsGuestBuiltin(invoked) return "builtin"
     ""
 }
 

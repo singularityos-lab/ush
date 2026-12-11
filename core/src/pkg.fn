@@ -148,12 +148,16 @@ struct PkgManager {
         option(&options, "DPkg::ConfigurePending=false")
         option(&options, "APT::Immediate-Configure=false")
         option(&options, "Dpkg::Options::=--force-not-root")
-        const excluded = texts.Fields(
-            "/usr/share/man/* /usr/share/doc/* /usr/lib/*/libc.so.6 /usr/lib/*/libc-*.so " +
-            "/lib/*/libc.so.6 /usr/lib/*/ld-linux*.so* /lib/*/ld-linux*.so* " +
-            "/usr/lib/*/ld-*.so* /lib/ld-linux* /lib64/ld-linux* /usr/lib/ld-linux* " +
-            "/usr/lib64/ld-linux*"
+        var excluded = texts.Fields(
+            "/usr/share/man/* /usr/share/doc/* /lib/ld-linux* /lib64/ld-linux* " +
+            "/usr/lib/ld-linux* /usr/lib64/ld-linux*"
         )
+        const core = coreLibraryGlobs()
+        var at = 0
+        while at < core.Len() {
+            excluded.Append("/" + core.At(at))
+            at += 1
+        }
         var index = 0
         while index < excluded.Len() {
             option(&options, "Dpkg::Options::=--path-exclude=" + excluded.At(index))

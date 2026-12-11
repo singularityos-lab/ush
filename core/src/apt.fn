@@ -288,11 +288,34 @@ fn globName(name String, pattern String) bool {
     false
 }
 
-fn coreLibraryGlobs() texts.List {
+// Lists the runtime libraries the image's own C library and compiler
+// runtime provide; a Debian copy of any of them would shadow the image's.
+fn HostRuntimeLibraries() texts.List {
     texts.Fields(
-        "usr/lib/*/libc.so.6 usr/lib/*/libc-*.so lib/*/libc.so.6 " +
-        "usr/lib/*/ld-linux*.so* lib/*/ld-linux*.so* usr/lib/*/ld-*.so*"
+        "libc.so.6 libm.so.6 libmvec.so.1 libpthread.so.0 libdl.so.2 " +
+        "librt.so.1 libresolv.so.2 libutil.so.1 libanl.so.1 " +
+        "libBrokenLocale.so.1 libc_malloc_debug.so.0 libmemusage.so " +
+        "libpcprofile.so libnsl.so.1 libnss_compat.so.2 libnss_dns.so.2 " +
+        "libnss_files.so.2 libnss_hesiod.so.2 libthread_db.so.1 " +
+        "libgcc_s.so.1"
     )
+}
+
+// Lists the package root paths, relative to its top, that must never hold
+// a Debian C library, compiler runtime or dynamic loader.
+fn coreLibraryGlobs() texts.List {
+    var globs = texts.Fields(
+        "usr/lib/*/libc-*.so usr/lib/*/ld-linux*.so* lib/*/ld-linux*.so* " +
+        "usr/lib/*/ld-*.so*"
+    )
+    const libraries = HostRuntimeLibraries()
+    var index = 0
+    while index < libraries.Len() {
+        globs.Append("usr/lib/*/" + libraries.At(index))
+        globs.Append("lib/*/" + libraries.At(index))
+        index += 1
+    }
+    globs
 }
 
 // Removes the C library and dynamic loader a Debian package may drop into
@@ -386,9 +409,7 @@ fn EnsureDevGlibcSymlinks(prefix String) void {
         )
         return
     }
-    const libraries = texts.Fields(
-        "libc.so.6 libm.so.6 libpthread.so.0 libdl.so.2 librt.so.1 libresolv.so.2 libutil.so.1"
-    )
+    const libraries = HostRuntimeLibraries()
     var index = 0
     while index < libraries.Len() {
         const library = libraries.At(index)

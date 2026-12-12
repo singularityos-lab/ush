@@ -1,0 +1,27 @@
+package ush
+
+import texts
+import ush.core
+
+fn RunOpenURI(arguments texts.List) i32 {
+    if arguments.Len() != 1 {
+        core.Complain("usage: xdg-open <url>\n")
+        return 1
+    }
+    var request = core.NewBrokerRequest("OpenURI")
+    request.Session = core.Variable("USH_SESSION_ID")
+    request.Resource = arguments.At(0) + ""
+    const answered = core.CallBroker(request, quick())
+    const response = match answered {
+        Ok(found): found
+        Err(reason): {
+            core.Complain("xdg-open: " + reason + "\n")
+            return 3
+        }
+    }
+    if response.Error != "" {
+        core.Complain("xdg-open: " + response.Error + "\n")
+        return 4
+    }
+    0
+}

@@ -1,0 +1,71 @@
+package ush.core
+
+import linux
+import texts
+
+test "the guard kills at the limit and warns from nine tenths" {
+    const total u64 = 1000
+    expect(GuardVerdict(GuardReading { Used = 1000 Total = total Cpu = 0 }, 100) == "kill")
+    expect(GuardVerdict(GuardReading { Used = 900 Total = total Cpu = 0 }, 100) == "warn")
+    expect(GuardVerdict(GuardReading { Used = 899 Total = total Cpu = 0 }, 100) == "")
+    expect(GuardVerdict(GuardReading { Used = 500 Total = total Cpu = 0 }, 50) == "kill")
+    expect(GuardVerdict(GuardReading { Used = 5 Total = 0 Cpu = 0 }, 100) == "")
+    expect(Percent(250, 1000) == 25 && Percent(1, 0) == 0)
+}
+
+test "the unified cgroup line gives the directory" {
+    expect(CgroupPath("0::/user.slice/app.scope\n") == "/sys/fs/cgroup/user.slice/app.scope")
+    expect(CgroupPath("1:name=systemd:/x\n0::/\n") == "/sys/fs/cgroup")
+    expect(CgroupPath("1:name=systemd:/x\n") == "")
+}
+
+test "file cache does not count and shared memory does" {
+    const stat = "anon 400\nfile 500\nshmem 100\nkernel 10\n"
+    const file = StatValue(stat, "file") else {
+        expect(false)
+        return
+    }
+    expect(file == 500)
+    const missing = match StatValue(stat, "missing") {
+        Ok(found): false
+        Err(why): true
+    }
+    expect(missing)
+    expect(CgroupMemoryInUse(1000, stat) == 600)
+    expect(CgroupMemoryInUse(1000, "anon 1000\n") == 1000)
+    expect(CgroupMemoryInUse(100, "file 900\n") == 0)
+}
+
+test "meminfo, stat and status give bytes and microseconds" {
+    expect(MemInfoTotal("MemTotal:       16000 kB\nMemFree: 1 kB\n") == 16384000)
+    expect(MemInfoTotal("MemFree: 1 kB\n") == 0)
+    const stat = "42 (a b) c) S 1 42 42 0 -1 4194304 10 0 0 0 250 50 0 0 20 0 1 0 5 0 0"
+    expect(ProcessCpu(stat) == 3000000)
+    expect(ProcessCpu("garbage") == 0)
+    expect(ResidentBytes("Name: x\nVmRSS:\t  2048 kB\n") == 2097152)
+    expect(ResidentBytes("Name: kthreadd\n") == 0)
+}
+
+test "a process without children has no descendants" {
+    const current = i32.From(linux.Process()) else {
+        expect(false)
+        return
+    }
+    expect(Descendants(current).Len() == 0)
+}
+
+test "the guard kills a tree over its limit" {
+    var program = linux.NewProgram("/bin/sleep", ArgumentVector(texts.Fields("sleep 30")))
+    const process = linux.Start(program) else {
+        expect(false)
+        return
+    }
+    var guard = NewResourceGuard(process, 0, 0)
+    expect(CheckGuard(&guard))
+    expect(guard.Killed)
+    const ended = linux.WaitFor(process) else {
+        expect(false)
+        return
+    }
+    expect(ended.Signal == 9)
+}

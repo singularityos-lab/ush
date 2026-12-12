@@ -1,14 +1,5 @@
-# Compiled binaries
-/ush
-/ush-broker
-/ush-static
-/ush-broker-static
-
-# Go
-vendor/
-*.test
-*.out
-coverage.*
+# Build output
+/build/
 
 # Logs and session dumps
 *.log
@@ -21,7 +12,4 @@ typescript
 .DS_Store
 
 # build artifacts
-/ush
-/ush-broker
 *.so
-internal/preload/ush-chown-shim.so

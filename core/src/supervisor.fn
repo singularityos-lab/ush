@@ -1,0 +1,1013 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.collections
+import std.format
+import std.fs
+import std.text
+import texts
+
+fn procText(thread u32, leaf String) String {
+    const found = fs.ReadTextSync("/proc/" + format.U32(thread) + "/" + leaf, 65536) else {
+        return ""
+    }
+    found
+}
+
+fn ProgramName(thread u32) String {
+    const name = texts.Trim(procText(thread, "comm"))
+    if name == "" return "unknown"
+    name
+}
+
+fn ProgramPath(thread u32) String {
+    const target = linux.ReadLink("/proc/" + format.U32(thread) + "/exe") else {
+        return ""
+    }
+    if text.EndsWith(target, " (deleted)") return ""
+    target
+}
+
+fn StatusField(thread u32, key String) i32 {
+    const lines = texts.Lines(procText(thread, "status"))
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if !text.StartsWith(line, key + ":") continue
+        const value = texts.Trim(texts.Slice(line, text.ByteLen(key) + 1, text.ByteLen(line)))
+        const number = parseNumber(value)
+        return number
+    }
+    0
+}
+
+fn parseNumber(value String) i32 {
+    var total i64 = 0
+    var index u64 = 0
+    const length = text.ByteLen(value)
+    if length == 0 return 0
+    while index < length {
+        const digit = texts.ByteAt(value, index)
+        if digit < 48 || digit > 57 return 0
+        const step = i64.From(digit - 48) else {
+            return 0
+        }
+        total = total * 10 + step
+        if total > 2147483647 return 0
+        index += 1
+    }
+    const number = i32.From(total) else {
+        return 0
+    }
+    number
+}
+
+fn statFields(process i32) texts.List {
+    const thread = u32.From(process) else {
+        return texts.NewList()
+    }
+    const line = procText(thread, "stat")
+    var last = text.Copy(line)
+    var at = text.ByteLen(line)
+    while at > 0 {
+        at -= 1
+        if texts.ByteAt(line, at) == 41 {
+            last = texts.Slice(line, at + 1, text.ByteLen(line))
+            break
+        }
+    }
+    texts.Fields(last)
+}
+
+fn StartTime(process i32) String {
+    const fields = statFields(process)
+    if fields.Len() < 20 return "0"
+    text.Copy(fields.At(19))
+}
+
+fn readGuestText(thread u32, address u64) String {
+    const process = i32.From(thread) else {
+        return ""
+    }
+    const found = linux.ReadProcessText(process, address, 4096) else {
+        return ""
+    }
+    found
+}
+
+fn ResolveAt(thread u32, directory i32, address u64) String {
+    const path = readGuestText(thread, address)
+    if path == "" return ""
+    if text.StartsWith(path, "/") return texts.CleanPath(path)
+    const leaf = if directory == -100 { "cwd" } else { "fd/" + format.I32(directory) }
+    const base = linux.ReadLink("/proc/" + format.U32(thread) + "/" + leaf) else {
+        return ""
+    }
+    if !text.StartsWith(base, "/") return ""
+    texts.CleanPath(base + "/" + path)
+}
+
+fn DescriptorPath(thread u32, descriptor i32) String {
+    const link = "/proc/" + format.U32(thread) + "/fd/" + format.I32(descriptor)
+    const target = linux.ReadLink(link) else {
+        return ""
+    }
+    if !text.StartsWith(target, "/") return ""
+    target
+}
+
+struct DeleteGuard {
+    Home String
+    Roots texts.List
+    Exempt texts.List
+    Protected texts.List
+    Limit i32
+    WindowMicros u64
+    Hits texts.List
+    Pending texts.List
+    Waiting texts.List
+    Decided texts.List
+    StrictUntil u64
+}
+
+fn userDirectoryNames(home String) texts.List {
+    var names = texts.NewList()
+    const lines = texts.Lines(procFile(home + "/.config/user-dirs.dirs"))
+    var index = 0
+    while index < lines.Len() {
+        const line = texts.Trim(lines.At(index))
+        index += 1
+        if !text.StartsWith(line, "XDG_") continue
+        const halves = texts.Cut(line, "=")
+        if !halves.Found continue
+        var value = texts.Replace(halves.After, "\"", "")
+        if text.StartsWith(value, "$HOME/") {
+            value = texts.Slice(value, 6, text.ByteLen(value))
+        }
+        if value == "" || value == "$HOME" || text.Contains(value, "/") continue
+        names.Append(text.Copy(value))
+    }
+    names
+}
+
+fn procFile(path String) String {
+    const found = fs.ReadTextSync(path, 65536) else {
+        return ""
+    }
+    found
+}
+
+fn NewDeleteGuard(home String, shares texts.List) DeleteGuard {
+    const clean = texts.CleanPath(home)
+    var roots = texts.NewList()
+    roots.Append(text.Copy(clean))
+    var exempt = texts.NewList()
+    exempt.Append(clean + "/.local/share/ush")
+    var protected = texts.NewList()
+    protected.Append(text.Copy(clean))
+    const personal = texts.Fields(
+        "Desktop Documents Downloads Music Pictures Public Templates Videos"
+    )
+    var index = 0
+    while index < personal.Len() {
+        protected.Append(clean + "/" + personal.At(index))
+        index += 1
+    }
+    const named = userDirectoryNames(clean)
+    index = 0
+    while index < named.Len() {
+        protected.Append(clean + "/" + named.At(index))
+        index += 1
+    }
+    index = 0
+    while index < shares.Len() {
+        const share = texts.CleanPath(shares.At(index))
+        index += 1
+        if share == "/" || share == "" continue
+        roots.Append(text.Copy(share))
+        protected.Append(text.Copy(share))
+    }
+    DeleteGuard {
+        Home = text.Copy(clean)
+        Roots = roots
+        Exempt = exempt
+        Protected = protected
+        Limit = 200
+        WindowMicros = 10000000
+        Hits = texts.NewList()
+        Pending = texts.NewList()
+        Waiting = texts.NewList()
+        Decided = texts.NewList()
+        StrictUntil = 0
+    }
+}
+
+fn DeleteExemptName(name String) bool {
+    texts.Fields(
+        "tmp .tmp .cache node_modules build target dist __pycache__ .git .venv venv .tox " +
+        ".gradle _build .zig-cache zig-cache zig-out"
+    ).Contains(name)
+}
+
+methods DeleteGuard {
+    fn IsProtected(self, path String) bool {
+        const wanted = HomeAlias(texts.CleanPath(path))
+        var index = 0
+        while index < self.Protected.Len() {
+            if HomeAlias(self.Protected.At(index)) == wanted return true
+            index += 1
+        }
+        false
+    }
+
+    fn Counted(self, path String) bool {
+        if UnderAny(path, self.Exempt) return false
+        var root = ""
+        var index = 0
+        while index < self.Roots.Len() {
+            const candidate = self.Roots.At(index)
+            index += 1
+            var single = texts.NewList()
+            single.Append(text.Copy(candidate))
+            if UnderAny(path, single) && text.ByteLen(candidate) > text.ByteLen(root) {
+                root = text.Copy(candidate)
+            }
+        }
+        if root == "" return false
+        const base = HomeAlias(root)
+        const full = HomeAlias(texts.CleanPath(path))
+        if full == base return true
+        const relative = texts.Slice(full, text.ByteLen(base) + 1, text.ByteLen(full))
+        const parts = texts.Split(relative, 47)
+        index = 0
+        while index < parts.Len() {
+            if DeleteExemptName(parts.At(index)) return false
+            index += 1
+        }
+        true
+    }
+
+    fn Where(self, path String) String {
+        const clean = texts.CleanPath(path)
+        var directory = "/"
+        var at = text.ByteLen(clean)
+        while at > 0 {
+            at -= 1
+            if texts.ByteAt(clean, at) == 47 {
+                directory = if at == 0 { "/" } else { texts.Slice(clean, 0, at) }
+                break
+            }
+        }
+        if directory == self.Home return "~"
+        if text.StartsWith(directory, self.Home + "/") {
+            const start = text.ByteLen(self.Home) + 1
+            const rest = texts.Slice(directory, start, text.ByteLen(directory))
+            const top = texts.Cut(rest, "/")
+            if top.Found return "~/" + top.Before
+            return "~/" + rest
+        }
+        directory
+    }
+}
+
+fn threadOf(process i32) u32 {
+    const thread = u32.From(process) else {
+        return 0
+    }
+    thread
+}
+
+fn JobOf(process i32, shell i32) i32 {
+    var current = StatusField(threadOf(process), "Tgid")
+    if current <= 0 {
+        current = process
+    }
+    const self = i32.From(linux.Process()) else {
+        return current
+    }
+    var steps = 0
+    while steps < 64 && current != shell {
+        const parent = StatusField(threadOf(current), "PPid")
+        if parent <= 1 || parent == shell || parent == self break
+        current = parent
+        steps += 1
+    }
+    current
+}
+
+fn EndTree(root i32) void {
+    if root <= 1 || threadOf(root) == linux.Process() return
+    var queue = collections.NewQueue<i32>()
+    queue.Enqueue(root)
+    const entries = Names("/proc")
+    while true {
+        const next = match queue.Dequeue() {
+            Some(found): found
+            None: {
+                break
+            }
+        }
+        discard linux.Signal(next, 9)
+        var index = 0
+        while index < entries.Len() {
+            const pid = parseNumber(entries.At(index))
+            index += 1
+            if pid <= 0 continue
+            const fields = statFields(pid)
+            if fields.Len() > 1 && parseNumber(fields.At(1)) == next {
+                queue.Enqueue(pid)
+            }
+        }
+    }
+}
+
+struct supervisorState {
+    Listener i32
+    Settings SupervisorSettings
+    Guard DeleteGuard
+    Kinds texts.List
+    Report i32
+    Brokered bool
+    CheckedAt u64
+    EnforceMount bool
+    Sink GuardSink
+    Workers texts.List
+}
+
+fn emit(
+    &state supervisorState,
+    kind String,
+    thread u32,
+    path String,
+    destination String,
+    detail String
+) void {
+    state.Sink.Emit(GuardEvent {
+        Kind = text.Copy(kind)
+        Process = thread
+        Program = ProgramName(thread)
+        Path = text.Copy(path)
+        Destination = text.Copy(destination)
+        Detail = text.Copy(detail)
+    })
+}
+
+fn callKinds() texts.List {
+    var kinds = texts.NewList()
+    const names = HandedCalls()
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        match linux.SyscallNumber(name) {
+            Some(number): kinds.Append(format.U32(number) + " " + name)
+            None: {}
+        }
+    }
+    kinds
+}
+
+fn callName(kinds texts.List, number u32) String {
+    const prefix = format.U32(number) + " "
+    var index = 0
+    while index < kinds.Len() {
+        const entry = kinds.At(index)
+        index += 1
+        if text.StartsWith(entry, prefix) {
+            return texts.Slice(entry, text.ByteLen(prefix), text.ByteLen(entry))
+        }
+    }
+    ""
+}
+
+fn brokered(&state supervisorState) bool {
+    const now = linux.MonotonicMicroseconds()
+    if state.CheckedAt == 0 || now - state.CheckedAt > 5000000 {
+        state.Brokered = BrokerAvailable()
+        state.CheckedAt = now
+    }
+    state.Brokered
+}
+
+fn answer(listener i32, id u64, allow bool) void {
+    if allow {
+        discard linux.ContinueCall(listener, id)
+        return
+    }
+    discard linux.FailCall(listener, id, 1)
+}
+
+fn askBroker(verdict Verdict, session String) bool {
+    if verdict.App != "" {
+        var trusted = NewBrokerRequest("IsAppTrusted")
+        trusted.App = text.Copy(verdict.App)
+        match CallBroker(trusted, PermissionMilliseconds()) {
+            Ok(response): {
+                if response.Trusted return true
+            }
+            Err(reason): {}
+        }
+    }
+    var request = NewBrokerRequest("RequestPermission")
+    request.Category = text.Copy(verdict.Category)
+    request.Resource = text.Copy(verdict.Resource)
+    request.Reason = text.Copy(verdict.Reason)
+    request.Session = text.Copy(session)
+    match CallBroker(request, PermissionMilliseconds()) {
+        Ok(response): response.Error == "" && response.Decision != "deny"
+        Err(reason): false
+    }
+}
+
+fn confirmDelete(program String, place String) bool {
+    if !EnsureBroker() return false
+    var request = NewBrokerRequest("ConfirmDelete")
+    request.App = text.Copy(program)
+    request.Resource = text.Copy(place)
+    match CallBroker(request, PermissionMilliseconds()) {
+        Ok(response): response.Error == "" && response.Trusted
+        Err(reason): false
+    }
+}
+
+fn applyVerdict(&state supervisorState, notice linux.SeccompNotice, verdict Verdict) void {
+    if verdict.Kind == "continue" {
+        answer(state.Listener, notice.Id, true)
+        return
+    }
+    if verdict.Kind == "refuse" {
+        answer(state.Listener, notice.Id, false)
+        return
+    }
+    if verdict.Kind == "strip" {
+        const target = "/proc/" + format.U32(notice.Thread) + "/root" + verdict.Path
+        match linux.ChangeMode(target, verdict.Mode) {
+            Ok: {
+                emit(&state, "open", notice.Thread, verdict.Path, "", "exec-bit-stripped")
+                discard linux.ReturnFromCall(state.Listener, notice.Id, 0)
+            }
+            Err(error): {
+                discard linux.FailCall(state.Listener, notice.Id, linux.ErrorNumber(error))
+            }
+        }
+        return
+    }
+    var asked = verdict.Copy()
+    if asked.App == "" {
+        asked.App = ProgramPath(notice.Thread)
+    }
+    const worker = linux.Fork() else error {
+        answer(state.Listener, notice.Id, false)
+        return
+    }
+    if worker == 0 {
+        answer(state.Listener, notice.Id, askBroker(asked, state.Settings.Session))
+        linux.ExitNow(0)
+    }
+    state.Workers.Append(format.I32(worker))
+}
+
+fn openVerdictOf(&state supervisorState, notice linux.SeccompNotice, name String) Verdict {
+    var path = ""
+    var flags u64 = 0
+    if name == "open" || name == "creat" {
+        path = ResolveAt(notice.Thread, -100, notice.Argument(0))
+        flags = if name == "creat" { 577 } else { notice.Argument(1) }
+    }
+    if name == "openat" || name == "openat2" {
+        path = ResolveAt(notice.Thread, notice.SignedArgument(0), notice.Argument(1))
+        flags = notice.Argument(2)
+    }
+    if name == "openat2" {
+        const process = i32.From(notice.Thread) else {
+            return Allowed()
+        }
+        const how = linux.ReadProcessMemory(process, notice.Argument(2), 8) else {
+            return Allowed()
+        }
+        flags = littleEndian(how)
+    }
+    if path == "" return Allowed()
+    if !text.StartsWith(path, "/dev/") return Allowed()
+    if !SafeDevicePath(path) && (flags & 65536) == 0 {
+        const access = if (flags & 3) != 0 { "write" } else { "read" }
+        emit(&state, "open", notice.Thread, path, "", access)
+    }
+    const online = brokered(&state)
+    const program = ProgramName(notice.Thread)
+    OpenVerdict(state.Settings, path, flags, program, ProgramPath(notice.Thread), online)
+}
+
+fn littleEndian(data bytes.Bytes) u64 {
+    var value u64 = 0
+    var index u64 = 8
+    while index > 0 {
+        index -= 1
+        const part = data.At(index) else {
+            return 0
+        }
+        value = value * 256 + u64.From(part)
+    }
+    value
+}
+
+fn connectVerdictOf(&state supervisorState, notice linux.SeccompNotice) Verdict {
+    const enforcing = !state.Settings.Developer && brokered(&state)
+    const length = notice.Argument(2)
+    if length < 2 || length > 128 {
+        if enforcing return Refused()
+        return Allowed()
+    }
+    const process = i32.From(notice.Thread) else {
+        return Refused()
+    }
+    const data = match linux.ReadProcessMemory(process, notice.Argument(1), length) {
+        Ok(found): found
+        Err(error): {
+            if enforcing return Refused()
+            return Allowed()
+        }
+    }
+    const destination = match ParseDestination(data) {
+        Some(found): found
+        None: {
+            return Allowed()
+        }
+    }
+    const local = state.Settings.Isolated || SensitiveHostPort(destination.Port)
+    const exempt = destination.Loopback && local
+    if !exempt {
+        const where = destination.Address + ":" + format.U32(destination.Port)
+        emit(&state, "connect", notice.Thread, "", where, "")
+    }
+    const online = brokered(&state)
+    ConnectVerdict(state.Settings, destination, ProgramName(notice.Thread), online)
+}
+
+fn chmodVerdictOf(&state supervisorState, notice linux.SeccompNotice, name String) Verdict {
+    if state.Settings.Shares.Len() == 0 return Allowed()
+    if name == "chmod" {
+        const path = ResolveAt(notice.Thread, -100, notice.Argument(0))
+        return ChmodVerdict(state.Settings, path, permissionBits(notice.Argument(1)))
+    }
+    if name == "fchmod" {
+        const path = DescriptorPath(notice.Thread, notice.SignedArgument(0))
+        return ChmodVerdict(state.Settings, path, permissionBits(notice.Argument(1)))
+    }
+    const path = ResolveAt(notice.Thread, notice.SignedArgument(0), notice.Argument(1))
+    ChmodVerdict(state.Settings, path, permissionBits(notice.Argument(2)))
+}
+
+fn permissionBits(value u64) u32 {
+    const mode = u32.From(value & 4095) else {
+        return 0
+    }
+    mode
+}
+
+fn jobKey(job i32) String {
+    format.I32(job) + ":" + StartTime(job)
+}
+
+fn keyProcess(key String) i32 {
+    parseNumber(texts.Cut(key, ":").Before)
+}
+
+fn withoutKey(list texts.List, key String) texts.List {
+    var kept = texts.NewList()
+    var index = 0
+    while index < list.Len() {
+        const entry = list.At(index)
+        index += 1
+        if texts.Fields(entry).Len() >= 2 && texts.Fields(entry).At(1) == key continue
+        if texts.Fields(entry).Len() >= 1 && texts.Fields(entry).At(0) == key continue
+        kept.Append(text.Copy(entry))
+    }
+    kept
+}
+
+fn checkDelete(&state supervisorState, notice linux.SeccompNotice, path String) String {
+    const clean = texts.CleanPath(path)
+    if state.Guard.IsProtected(clean) return "refuse"
+    if !state.Guard.Counted(clean) return "continue"
+    const thread = i32.From(notice.Thread) else {
+        return "refuse"
+    }
+    const job = JobOf(thread, state.Settings.Shell)
+    const key = jobKey(job)
+    const now = linux.MonotonicMicroseconds()
+    var index = 0
+    while index < state.Guard.Decided.Len() {
+        const fields = texts.Fields(state.Guard.Decided.At(index))
+        index += 1
+        if fields.Len() < 3 || fields.At(0) != key continue
+        const until = parseWide(fields.At(2))
+        if until == 0 || now < until {
+            if fields.At(1) == "1" return "continue"
+            return "refuse"
+        }
+        state.Guard.Decided = withoutKey(state.Guard.Decided, key)
+        break
+    }
+    if state.Guard.Pending.Contains(key) {
+        state.Guard.Waiting.Append(key + " " + format.U64(notice.Id))
+        return "wait"
+    }
+    state.Guard.Hits.Append(format.U64(now) + " " + key)
+    var kept = texts.NewList()
+    index = 0
+    while index < state.Guard.Hits.Len() {
+        const entry = state.Guard.Hits.At(index)
+        index += 1
+        const at = parseWide(texts.Fields(entry).At(0))
+        if now - at > state.Guard.WindowMicros continue
+        kept.Append(text.Copy(entry))
+    }
+    state.Guard.Hits = kept
+    const calm = state.Guard.Hits.Len() <= state.Guard.Limit
+    if calm && now >= state.Guard.StrictUntil return "continue"
+    state.Guard.Pending.Append(text.Copy(key))
+    state.Guard.Waiting.Append(key + " " + format.U64(notice.Id))
+    const program = ProgramName(threadOf(job))
+    const place = state.Guard.Where(clean)
+    const worker = linux.Fork() else error {
+        settleDelete(&state, key, false)
+        return "wait"
+    }
+    if worker == 0 {
+        const allowed = confirmDelete(program, place)
+        const line = key + " " + (if allowed { "1" } else { "0" }) + "\n"
+        discard linux.WriteAll(state.Report, bytes.FromText(line))
+        linux.ExitNow(0)
+    }
+    state.Workers.Append(format.I32(worker))
+    "wait"
+}
+
+fn parseWide(value String) u64 {
+    var total u64 = 0
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        const digit = texts.ByteAt(value, index)
+        if digit < 48 || digit > 57 return 0
+        total = total * 10 + (digit - 48)
+        index += 1
+    }
+    total
+}
+
+fn settleDelete(&state supervisorState, key String, allowed bool) void {
+    const job = keyProcess(key)
+    const shell = job == state.Settings.Shell
+    state.Guard.Hits = withoutKey(state.Guard.Hits, key)
+    var until u64 = 0
+    if !allowed {
+        state.Guard.StrictUntil = linux.MonotonicMicroseconds() + 120000000
+        if shell {
+            until = state.Guard.StrictUntil
+        }
+    }
+    state.Guard.Decided = withoutKey(state.Guard.Decided, key)
+    const outcome = if allowed { "1" } else { "0" }
+    state.Guard.Decided.Append(key + " " + outcome + " " + format.U64(until))
+    var index = 0
+    while index < state.Guard.Waiting.Len() {
+        const fields = texts.Fields(state.Guard.Waiting.At(index))
+        index += 1
+        if fields.Len() < 2 || fields.At(0) != key continue
+        answer(state.Listener, parseWide(fields.At(1)), allowed)
+    }
+    state.Guard.Waiting = withoutKey(state.Guard.Waiting, key)
+    state.Guard.Pending = state.Guard.Pending.Without(key)
+    if !allowed && !shell {
+        EndTree(job)
+    }
+    var live = texts.NewList()
+    index = 0
+    while index < state.Guard.Decided.Len() {
+        const entry = state.Guard.Decided.At(index)
+        index += 1
+        const decidedKey = texts.Fields(entry).At(0)
+        if jobKey(keyProcess(decidedKey)) != decidedKey continue
+        live.Append(text.Copy(entry))
+    }
+    state.Guard.Decided = live
+}
+
+fn deleteOutcome(&state supervisorState, notice linux.SeccompNotice, name String) String {
+    if name == "unlink" || name == "rmdir" {
+        const path = ResolveAt(notice.Thread, -100, notice.Argument(0))
+        if path == "" return "continue"
+        return checkDelete(&state, notice, path)
+    }
+    if name == "unlinkat" {
+        const path = ResolveAt(notice.Thread, notice.SignedArgument(0), notice.Argument(1))
+        if path == "" return "continue"
+        return checkDelete(&state, notice, path)
+    }
+    var from = ""
+    var to = ""
+    if name == "rename" {
+        from = ResolveAt(notice.Thread, -100, notice.Argument(0))
+        to = ResolveAt(notice.Thread, -100, notice.Argument(1))
+    }
+    if name == "renameat" || name == "renameat2" {
+        from = ResolveAt(notice.Thread, notice.SignedArgument(0), notice.Argument(1))
+        to = ResolveAt(notice.Thread, notice.SignedArgument(2), notice.Argument(3))
+    }
+    if from == "" || to == "" return "continue"
+    if state.Guard.IsProtected(from) || state.Guard.IsProtected(to) return "refuse"
+    if state.Guard.Counted(from) && !UnderAny(to, state.Guard.Roots) {
+        return checkDelete(&state, notice, from)
+    }
+    "continue"
+}
+
+fn handleNotice(&state supervisorState, notice linux.SeccompNotice) void {
+    const name = callName(state.Kinds, notice.Call)
+    const kind = CallKind(name)
+    if kind == "delete" || kind == "rename" {
+        const outcome = deleteOutcome(&state, notice, name)
+        if outcome == "wait" return
+        answer(state.Listener, notice.Id, outcome == "continue")
+        return
+    }
+    if kind == "socket" {
+        const online = brokered(&state)
+        const verdict = SocketVerdict(
+            state.Settings,
+            notice.SignedArgument(0),
+            notice.SignedArgument(1),
+            notice.SignedArgument(2),
+            ProgramName(notice.Thread),
+            online
+        )
+        applyVerdict(&state, notice, verdict)
+        return
+    }
+    if kind == "connect" {
+        const verdict = connectVerdictOf(&state, notice)
+        applyVerdict(&state, notice, verdict)
+        return
+    }
+    if kind == "open" {
+        const verdict = openVerdictOf(&state, notice, name)
+        applyVerdict(&state, notice, verdict)
+        return
+    }
+    if kind == "exec" {
+        const address = if name == "execveat" { notice.Argument(1) } else { notice.Argument(0) }
+        emit(&state, "exec", notice.Thread, readGuestText(notice.Thread, address), "", "")
+        answer(state.Listener, notice.Id, true)
+        return
+    }
+    if kind == "mount" {
+        const read = readGuestText(notice.Thread, notice.Argument(1))
+        const target = if read == "" { "<unknown>" } else { text.Copy(read) }
+        emit(&state, "mount", notice.Thread, text.Copy(target), "", "")
+        const online = brokered(&state)
+        const program = ProgramName(notice.Thread)
+        const verdict = MountVerdict(state.Settings, target, program, state.EnforceMount, online)
+        applyVerdict(&state, notice, verdict)
+        return
+    }
+    if kind == "chmod" {
+        const verdict = chmodVerdictOf(&state, notice, name)
+        applyVerdict(&state, notice, verdict)
+        return
+    }
+    answer(state.Listener, notice.Id, true)
+}
+
+fn reapWorkers(&workers texts.List) void {
+    var alive = texts.NewList()
+    var index = 0
+    while index < workers.Len() {
+        const worker = parseNumber(workers.At(index))
+        index += 1
+        const ended = linux.Collect(worker) else {
+            continue
+        }
+        if ended.Process == worker continue
+        alive.Append(format.I32(worker))
+    }
+    workers = alive
+}
+
+fn readReports(&state supervisorState, reader i32, &pending String) void {
+    const data = linux.ReadSome(reader, 4096) else {
+        return
+    }
+    const chunk = data.Text() else {
+        return
+    }
+    pending = text.Copy(pending) + chunk
+    while text.Contains(pending, "\n") {
+        const halves = texts.Cut(pending, "\n")
+        const fields = texts.Fields(halves.Before)
+        pending = text.Copy(halves.After)
+        if fields.Len() < 2 continue
+        settleDelete(&state, fields.At(0), fields.At(1) == "1")
+    }
+}
+
+fn ListenForGuest(path String) Result<i32, String> {
+    const halves = texts.Cut(path, "/ush-seccomp-")
+    const directory = text.Copy(halves.Before)
+    if !MakeTree(directory, 448) return .Err("cannot create " + directory)
+    discard linux.RemovePath(path)
+    const listening = linux.ListenLocal(path) else error {
+        return .Err("listen " + path + ": " + linux.Describe(error))
+    }
+    .Ok(listening)
+}
+
+fn takeListener(listening i32, &shell i32) i32 {
+    const accepted = linux.Accept(listening) else {
+        return -1
+    }
+    var carried = match linux.ReadWithDescriptors(accepted.Descriptor, 16) {
+        Ok(found): found
+        Err(error): {
+            linux.CloseDescriptor(accepted.Descriptor)
+            return -1
+        }
+    }
+    linux.CloseDescriptor(accepted.Descriptor)
+    if accepted.Peer.Known {
+        shell = accepted.Peer.Process
+    }
+    match carried.Descriptors.Dequeue() {
+        Some(found): found
+        None: -1
+    }
+}
+
+// Answers the guest's calls until process ends. When signals is a watch from
+// linux.WatchSignals, hangups and terminations arriving on it are passed on to
+// process and every other signal on it is dropped; -1 watches none.
+fn SuperviseUntilExit(
+    listening i32,
+    path String,
+    settings SupervisorSettings,
+    process i32,
+    signals i32
+) Result<linux.Ended, linux.Error> {
+    const ending = linux.OpenProcess(process) else error {
+        linux.CloseDescriptor(listening)
+        discard linux.RemovePath(path)
+        return linux.WaitFor(process)
+    }
+    const report = linux.Pipe() else error {
+        linux.CloseDescriptor(listening)
+        linux.CloseDescriptor(ending)
+        discard linux.RemovePath(path)
+        return linux.WaitFor(process)
+    }
+    const poller = linux.NewPoller() else error {
+        linux.CloseDescriptor(listening)
+        linux.CloseDescriptor(ending)
+        discard linux.RemovePath(path)
+        return linux.WaitFor(process)
+    }
+    var state = supervisorState {
+        Listener = -1
+        Settings = settings.Copy()
+        Guard = NewDeleteGuard(settings.Home, settings.Shares)
+        Kinds = callKinds()
+        Report = report.Writer
+        Brokered = false
+        CheckedAt = 0
+        EnforceMount = Variable("USH_SECCOMP_ENFORCE_MOUNT") == "1"
+        Sink = NewGuardSink(settings.Session)
+        Workers = texts.NewList()
+    }
+    discard poller.Watch(listening, 3)
+    discard poller.Watch(ending, 4)
+    discard poller.Watch(report.Reader, 2)
+    if signals >= 0 {
+        discard poller.Watch(signals, 5)
+    }
+    var open = listening
+    var pending = ""
+    var guard = NewResourceGuard(process, guardInterval(), 100)
+    while true {
+        reapWorkers(&state.Workers)
+        discard CheckGuard(&guard)
+        const ready = poller.Wait(1000) else error {
+            break
+        }
+        if ready.TimedOut continue
+        if ready.Token == 4 break
+        if ready.Token == 5 {
+            forwardSignal(signals, process)
+            continue
+        }
+        if ready.Token == 3 {
+            discard poller.Forget(open)
+            var shell = state.Settings.Shell
+            const listener = takeListener(open, &shell)
+            linux.CloseDescriptor(open)
+            open = -1
+            discard linux.RemovePath(path)
+            state.Settings.Shell = shell
+            if listener >= 0 {
+                state.Listener = listener
+                discard poller.Watch(listener, 1)
+            }
+            continue
+        }
+        if ready.Token == 2 {
+            readReports(&state, report.Reader, &pending)
+            continue
+        }
+        if ready.Closed {
+            discard poller.Forget(state.Listener)
+            linux.CloseDescriptor(state.Listener)
+            state.Listener = -1
+            continue
+        }
+        match linux.NextSeccompNotice(state.Listener) {
+            Ok(notice): handleNotice(&state, notice)
+            Err(error): {}
+        }
+    }
+    if open >= 0 {
+        linux.CloseDescriptor(open)
+        discard linux.RemovePath(path)
+    }
+    if state.Listener >= 0 {
+        linux.CloseDescriptor(state.Listener)
+    }
+    linux.CloseDescriptor(ending)
+    linux.CloseDescriptor(report.Reader)
+    linux.CloseDescriptor(report.Writer)
+    linux.WaitFor(process)
+}
+
+fn forwardSignal(signals i32, process i32) void {
+    const arrived = linux.NextSignal(signals) else {
+        return
+    }
+    if arrived.Number == 1 || arrived.Number == 15 {
+        discard linux.Signal(process, arrived.Number)
+    }
+}
+
+fn HandToSupervisor(path String, developer bool) String {
+    handListener(path, NotifyRefusedCalls(developer), HandedCalls())
+}
+
+// The calls a host program under the deletion guard hands to its supervisor:
+// removals and renames, nothing else.
+fn DeleteGuardCalls() texts.List {
+    texts.Fields("unlink unlinkat rmdir rename renameat renameat2")
+}
+
+// Puts the calling process under the deletion guard and hands the listener to
+// the supervisor listening at path. The filter survives exec, so the caller
+// replaces itself with the guarded program next. io_uring is refused because
+// its requests would never reach the filter.
+fn EnterDeleteGuard(path String) String {
+    handListener(path, texts.Fields("io_uring_setup"), DeleteGuardCalls())
+}
+
+fn handListener(path String, refused texts.List, handed texts.List) String {
+    match linux.ForbidNewPrivileges() {
+        Ok: {}
+        Err(error): {
+            return "PR_SET_NO_NEW_PRIVS: " + linux.Describe(error)
+        }
+    }
+    const connection = linux.ConnectLocal(path, 5000) else error {
+        return "cannot dial the supervisor: " + linux.Describe(error)
+    }
+    var filter = linux.NewSeccompFilter()
+    refuseAll(&filter, refused)
+    var index = 0
+    while index < handed.Len() {
+        match linux.SyscallNumber(handed.At(index)) {
+            Some(number): filter.Hand(number)
+            None: {}
+        }
+        index += 1
+    }
+    const listener = match filter.Install(linux.SeccompListener()) {
+        Ok(found): found
+        Err(error): {
+            linux.CloseDescriptor(connection)
+            return "seccomp notify filter: " + linux.Describe(error)
+        }
+    }
+    var passed = collections.NewQueue<i32>()
+    passed.Enqueue(listener)
+    const sent = linux.WriteWithDescriptors(connection, bytes.FromText("l"), $passed)
+    linux.CloseDescriptor(listener)
+    linux.CloseDescriptor(connection)
+    match sent {
+        Ok(count): ""
+        Err(error): "cannot hand the listener over: " + linux.Describe(error)
+    }
+}

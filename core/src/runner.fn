@@ -1,0 +1,294 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.io
+import std.text
+import texts
+
+// Runs a package tool with standard input on /dev/null and passes what it
+// prints through FilterAptLine as it arrives, standard output to standard
+// output and standard error to standard error.
+fn RunFiltered(
+    program String,
+    name String,
+    arguments texts.List,
+    environment String
+) Result<void, String> {
+    const output = linux.Pipe() else error {
+        return .Err(linux.Describe(error))
+    }
+    const errors = linux.Pipe() else error {
+        linux.CloseDescriptor(output.Reader)
+        linux.CloseDescriptor(output.Writer)
+        return .Err(linux.Describe(error))
+    }
+    var vector = texts.NewList()
+    vector.Append(text.Copy(name))
+    appendAll(&vector, arguments)
+    var started = linux.NewProgram(program, ArgumentVector(vector))
+    started.Environment = text.Copy(environment)
+    started.Output = output.Writer
+    started.Error = errors.Writer
+    const begun = linux.Start(started)
+    linux.CloseDescriptor(output.Writer)
+    linux.CloseDescriptor(errors.Writer)
+    const process = match begun {
+        Ok(found): found
+        Err(error): {
+            linux.CloseDescriptor(output.Reader)
+            linux.CloseDescriptor(errors.Reader)
+            return .Err("fork/exec " + program + ": " + linux.Describe(error))
+        }
+    }
+    pumpStreams(output.Reader, errors.Reader, name)
+    linux.CloseDescriptor(output.Reader)
+    linux.CloseDescriptor(errors.Reader)
+    const ended = linux.WaitFor(process) else error {
+        return .Err(linux.Describe(error))
+    }
+    if ended.Clean() return .Ok
+    .Err(ended.Text())
+}
+
+fn pumpStreams(output i32, errors i32, name String) void {
+    const poller = linux.NewPoller() else error {
+        drainStream(output, 1, name)
+        drainStream(errors, 2, name)
+        return
+    }
+    discard poller.Watch(output, 1)
+    discard poller.Watch(errors, 2)
+    var outputOpen = true
+    var errorsOpen = true
+    var outputRest = bytes.FromText("")
+    var errorsRest = bytes.FromText("")
+    while outputOpen || errorsOpen {
+        const ready = poller.Wait(-1) else error {
+            return
+        }
+        if ready.TimedOut continue
+        var descriptor = output
+        if ready.Token == 2 {
+            descriptor = errors
+        }
+        const chunk = match linux.ReadSome(descriptor, 65536) {
+            Ok(found): found
+            Err(error): {
+                if linux.NothingYet(error) continue
+                bytes.FromText("")
+            }
+        }
+        const size = match chunk.Len() {
+            Ok(found): found
+            Err(error): 0
+        }
+        if size == 0 {
+            discard poller.Forget(descriptor)
+            if ready.Token == 2 {
+                flushRest(errorsRest, 2, name)
+                errorsOpen = false
+                continue
+            }
+            flushRest(outputRest, 1, name)
+            outputOpen = false
+            continue
+        }
+        if ready.Token == 2 {
+            errorsRest = takeLines(errorsRest, chunk, 2, name)
+            continue
+        }
+        outputRest = takeLines(outputRest, chunk, 1, name)
+    }
+}
+
+fn drainStream(descriptor i32, stream u32, name String) void {
+    var rest = bytes.FromText("")
+    var more = true
+    while more {
+        const chunk = linux.ReadSome(descriptor, 65536) else {
+            more = false
+            continue
+        }
+        const size = match chunk.Len() {
+            Ok(found): found
+            Err(error): 0
+        }
+        if size == 0 {
+            more = false
+            continue
+        }
+        rest = takeLines(rest, chunk, stream, name)
+    }
+    flushRest(rest, stream, name)
+}
+
+fn takeLines(rest bytes.Bytes, chunk bytes.Bytes, stream u32, name String) own bytes.Bytes {
+    const joined = joinBytes(rest, chunk)
+    const size = match joined.Len() {
+        Ok(found): found
+        Err(error): 0
+    }
+    var last = size
+    var cursor = size
+    while cursor > 0 && last == size {
+        cursor -= 1
+        match joined.At(cursor) {
+            Ok(value): {
+                if value == 10 {
+                    last = cursor
+                }
+            }
+            Err(error): {}
+        }
+    }
+    if last == size return joined
+    const complete = match joined.Slice(0, last) {
+        Ok(found): found
+        Err(error): bytes.FromText("")
+    }
+    const lines = texts.Split(LossyText(complete), 10)
+    var index = 0
+    while index < lines.Len() {
+        emitLine(lines.At(index), stream, name)
+        index += 1
+    }
+    match joined.Slice(last + 1, size) {
+        Ok(found): found
+        Err(error): bytes.FromText("")
+    }
+}
+
+fn flushRest(rest bytes.Bytes, stream u32, name String) void {
+    const size = match rest.Len() {
+        Ok(found): found
+        Err(error): 0
+    }
+    if size == 0 return
+    emitLine(LossyText(rest), stream, name)
+}
+
+fn emitLine(line String, stream u32, name String) void {
+    if stream == 1 {
+        LogDebug("pkg: apt output", Fields("name\0" + name + "\0line\0" + line))
+    }
+    const shown = match FilterAptLine(line) {
+        Some(value): value
+        None: {
+            return
+        }
+    }
+    if stream == 2 {
+        discard io.WriteStderrText(shown + "\n")
+        return
+    }
+    discard io.WriteStdoutText(shown + "\n")
+}
+
+fn joinBytes(first bytes.Bytes, second bytes.Bytes) own bytes.Bytes {
+    const firstSize = match first.Len() {
+        Ok(found): found
+        Err(error): 0
+    }
+    const secondSize = match second.Len() {
+        Ok(found): found
+        Err(error): 0
+    }
+    var builder = match bytes.NewBuilder(firstSize + secondSize + 1) {
+        Ok(made): made
+        Err(error): {
+            return bytes.FromText("")
+        }
+    }
+    discard builder.Write(first)
+    discard builder.Write(second)
+    match builder.Finish() {
+        Ok(found): found
+        Err(error): bytes.FromText("")
+    }
+}
+
+// Reads bytes as text, each byte that is not ASCII in an invalid sequence
+// shown as `?`.
+fn LossyText(data bytes.Bytes) String {
+    match data.Text() {
+        Ok(value): {
+            return value
+        }
+        Err(error): {}
+    }
+    const size = match data.Len() {
+        Ok(found): found
+        Err(error): 0
+    }
+    var builder = match bytes.NewBuilder(size + 1) {
+        Ok(made): made
+        Err(error): {
+            return ""
+        }
+    }
+    var index u64 = 0
+    while index < size {
+        var value u64 = 63
+        match data.At(index) {
+            Ok(found): {
+                if found < 128 {
+                    value = found
+                }
+            }
+            Err(error): {}
+        }
+        discard builder.WriteByte(value)
+        index += 1
+    }
+    const finished = builder.Finish() else {
+        return ""
+    }
+    match finished.Text() {
+        Ok(value): value
+        Err(error): ""
+    }
+}
+
+// The time now in RFC 3339.
+fn RFC3339Now() String {
+    TimeStamp(NowLocal())
+}
+
+fn jsonList(list texts.List) String {
+    var shown = texts.NewList()
+    var index = 0
+    while index < list.Len() {
+        shown.Append(quoted(list.At(index)))
+        index += 1
+    }
+    "[" + texts.Join(shown, ",") + "]"
+}
+
+// Writes what pkg inspect finds about a package as one JSON object, with
+// empty lists left out.
+fn PackageInfoJSON(
+    name String,
+    version String,
+    files texts.List,
+    scripts texts.List,
+    units texts.List,
+    risk String,
+    moment String
+) String {
+    var parts = texts.NewList()
+    parts.Append("\"name\":" + quoted(name))
+    parts.Append("\"version\":" + quoted(version))
+    if files.Len() > 0 {
+        parts.Append("\"files\":" + jsonList(files))
+    }
+    if scripts.Len() > 0 {
+        parts.Append("\"scripts\":" + jsonList(scripts))
+    }
+    if units.Len() > 0 {
+        parts.Append("\"units\":" + jsonList(units))
+    }
+    parts.Append("\"risk\":" + quoted(risk))
+    parts.Append("\"inspect_at\":" + quoted(moment))
+    "{" + texts.Join(parts, ",") + "}"
+}

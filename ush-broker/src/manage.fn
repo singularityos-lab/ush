@@ -1,0 +1,296 @@
+package ush.broker
+
+import busservice
+import dbus
+import linux
+import std.text
+import texts
+import ush.core
+
+fn ManagementName() String {
+    "dev.sinty.ush.Broker"
+}
+
+fn ManagementPath() String {
+    "/dev/sinty/ush/Broker"
+}
+
+fn ManagementInterface() String {
+    "dev.sinty.ush.Broker1"
+}
+
+fn managementDescription() String {
+    var node = busservice.NewIntrospection(ManagementPath())
+    node.Interface(ManagementInterface())
+    node.Method("AllowApp")
+    node.In("appExe", "s")
+    node.Method("DenyApp")
+    node.In("appExe", "s")
+    node.Method("IsAppTrusted")
+    node.In("appExe", "s")
+    node.Out("trusted", "b")
+    node.Method("TrustDir")
+    node.In("path", "s")
+    node.Method("UntrustDir")
+    node.In("path", "s")
+    node.Method("IsDirTrusted")
+    node.In("path", "s")
+    node.Out("trusted", "b")
+    node.Method("TrustDevDir")
+    node.In("path", "s")
+    node.Method("UntrustDevDir")
+    node.In("path", "s")
+    node.Method("IsDevDirTrusted")
+    node.In("path", "s")
+    node.Out("trusted", "b")
+    node.Method("ListDevDirs")
+    node.Out("dirs", "s")
+    node.Method("DevShellStatus")
+    node.Out("policy", "s")
+    node.Out("enabled", "b")
+    node.Method("SetDevShellEnabled")
+    node.In("enabled", "b")
+    node.Method("ArmBootloaderUnlock")
+    node.In("armed", "b")
+    node.In("pin", "s")
+    node.Out("ok", "b")
+    node.Out("message", "s")
+    node.Method("BootloaderLockState")
+    node.Out("locked", "b")
+    node.Out("unlockArmed", "b")
+    node.Out("unlockCount", "i")
+    node.Method("SdbStatus")
+    node.Out("available", "b")
+    node.Out("active", "b")
+    node.Out("message", "s")
+    node.Method("SetSdbEnabled")
+    node.In("enabled", "b")
+    node.Out("ok", "b")
+    node.Out("active", "b")
+    node.Out("message", "s")
+    node.Method("SdbAutoApprove")
+    node.Out("enabled", "b")
+    node.Method("SetSdbAutoApprove")
+    node.In("enabled", "b")
+    node.Method("ResetSdbApprovals")
+    node.Method("SixStatus")
+    node.Out("available", "b")
+    node.Out("state", "s")
+    node.Method("SetSixEnabled")
+    node.In("enabled", "b")
+    node.Out("ok", "b")
+    node.Out("state", "s")
+    node.Out("message", "s")
+    node.Method("Reboot")
+    node.Method("PowerOff")
+    node.Introspectable()
+    node.Text()
+}
+
+fn takesText() texts.List {
+    texts.Fields(
+        "AllowApp DenyApp IsAppTrusted TrustDir UntrustDir IsDirTrusted TrustDevDir " +
+        "UntrustDevDir IsDevDirTrusted"
+    )
+}
+
+fn takesFlag() texts.List {
+    texts.Fields("SetDevShellEnabled SetSdbEnabled SetSdbAutoApprove SetSixEnabled")
+}
+
+fn takesNothing() texts.List {
+    texts.Fields(
+        "ListDevDirs DevShellStatus BootloaderLockState SdbStatus SdbAutoApprove " +
+        "ResetSdbApprovals SixStatus Reboot PowerOff"
+    )
+}
+
+fn localPeer() linux.Peer {
+    linux.Peer { Known = true Process = 0 User = linux.UserId() Group = linux.GroupId() }
+}
+
+fn busRequest(call dbus.Message) Option<core.BrokerRequest> {
+    const member = text.Copy(call.Member)
+    var request = core.NewBrokerRequest(member)
+    if member == "TrustDir" {
+        request.Method = "TrustDirConfirmed"
+    }
+    if member == "ArmBootloaderUnlock" {
+        request.Method = "SetBootloaderUnlockArmed"
+    }
+    if takesNothing().Contains(member) {
+        if call.Signature != "" return .None
+        return .Some(request)
+    }
+    readArguments(call, request)
+}
+
+fn readArguments(call dbus.Message, request core.BrokerRequest) Option<core.BrokerRequest> {
+    const member = text.Copy(call.Member)
+    var filled = request.Copy()
+    const created = call.Arguments()
+    var reader = match created {
+        Some(found): found
+        None: {
+            return .None
+        }
+    }
+    if takesText().Contains(member) {
+        if call.Signature != "s" return .None
+        const value = reader.String()
+        if reader.Failed() return .None
+        filled.App = text.Copy(value)
+        filled.Resource = text.Copy(value)
+        return .Some(filled)
+    }
+    if takesFlag().Contains(member) {
+        if call.Signature != "b" return .None
+        filled.Enable = reader.Bool()
+        if reader.Failed() return .None
+        return .Some(filled)
+    }
+    if member == "ArmBootloaderUnlock" {
+        if call.Signature != "bs" return .None
+        filled.Enable = reader.Bool()
+        filled.Pin = reader.String()
+        if reader.Failed() return .None
+        return .Some(filled)
+    }
+    .None
+}
+
+fn callerOf(reply Reply) own dbus.Message {
+    var call = dbus.NewMethodCall("", ManagementPath(), ManagementInterface(), reply.Member)
+    call.Serial = reply.Serial
+    call.Sender = text.Copy(reply.Sender)
+    call
+}
+
+fn busAnswer(reply Reply, response core.BrokerResponse) own dbus.Message {
+    const call = callerOf(reply)
+    const member = text.Copy(reply.Member)
+    if member == "IsAppTrusted" || member == "IsDirTrusted" || member == "IsDevDirTrusted" {
+        var shape = busservice.NewShape("b")
+        shape.Flag(response.Trusted)
+        return busservice.ShapedReply(call, shape)
+    }
+    if member == "SdbAutoApprove" {
+        var shape = busservice.NewShape("b")
+        shape.Flag(response.Enabled)
+        return busservice.ShapedReply(call, shape)
+    }
+    if member == "ListDevDirs" return busservice.TextReply(call, response.Permissions)
+    if member == "DevShellStatus" {
+        var shape = busservice.NewShape("sb")
+        shape.Text(response.Policy)
+        shape.Flag(response.Enabled)
+        return busservice.ShapedReply(call, shape)
+    }
+    if member == "ArmBootloaderUnlock" {
+        var message = text.Copy(response.Message)
+        if response.Error != "" && message == "" {
+            message = text.Copy(response.Error)
+        }
+        var shape = busservice.NewShape("bs")
+        shape.Flag(response.Error == "")
+        shape.Text(message)
+        return busservice.ShapedReply(call, shape)
+    }
+    if member == "SdbStatus" || member == "SetSdbEnabled" {
+        var shape = busservice.NewShape("bbs")
+        shape.Flag(response.Ok)
+        shape.Flag(response.Enabled)
+        shape.Text(response.Message)
+        return busservice.ShapedReply(call, shape)
+    }
+    if member == "SixStatus" {
+        var shape = busservice.NewShape("bs")
+        shape.Flag(response.Ok)
+        shape.Text(response.Decision)
+        return busservice.ShapedReply(call, shape)
+    }
+    if member == "SetSixEnabled" {
+        var shape = busservice.NewShape("bss")
+        shape.Flag(response.Ok)
+        shape.Text(response.Decision)
+        shape.Text(response.Message)
+        return busservice.ShapedReply(call, shape)
+    }
+    if response.Error != "" return busservice.Failed(call, response.Error)
+    if member == "BootloaderLockState" {
+        var shape = busservice.NewShape("bbi")
+        shape.Flag(response.Locked)
+        shape.Flag(response.UnlockArmed)
+        shape.Number(response.UnlockCount)
+        return busservice.ShapedReply(call, shape)
+    }
+    dbus.NewReturn(call)
+}
+
+methods Broker {
+    fn onBusMessage(&self, message dbus.Message) void {
+        if message.IsReturn() || message.IsFailure() {
+            discard self.portalAnswered(message)
+            return
+        }
+        if !message.IsCall() return
+        if message.Interface == "org.freedesktop.DBus.Introspectable" &&
+            message.Member == "Introspect" {
+            if message.Path == ManagementPath() {
+                self.sendBus(busservice.TextReply(message, managementDescription()))
+                return
+            }
+            self.sendBus(busservice.UnknownObject(message))
+            return
+        }
+        if message.Path != ManagementPath() {
+            self.sendBus(busservice.UnknownObject(message))
+            return
+        }
+        if message.Interface != "" && message.Interface != ManagementInterface() {
+            self.sendBus(busservice.UnknownInterface(message))
+            return
+        }
+        const parsed = busRequest(message)
+        const request = match parsed {
+            Some(found): found
+            None: {
+                if !takesText().Contains(message.Member) &&
+                    !takesFlag().Contains(message.Member) &&
+                    !takesNothing().Contains(message.Member) &&
+                    message.Member != "ArmBootloaderUnlock" {
+                    self.sendBus(busservice.UnknownMethod(message))
+                    return
+                }
+                self.sendBus(busservice.InvalidArguments(message))
+                return
+            }
+        }
+        const reply = Reply {
+            Client = -1
+            KeepOpen = false
+            Serial = message.Serial
+            Sender = text.Copy(message.Sender)
+            Member = text.Copy(message.Member)
+            NoReply = message.NoReply
+        }
+        self.Handle(request, reply, localPeer())
+    }
+
+    fn answerBus(&self, reply Reply, response core.BrokerResponse) void {
+        if reply.NoReply return
+        self.sendBus(busAnswer(reply, response))
+    }
+
+    fn sendBus(&self, $message own dbus.Message) void {
+        const taken = replace self.Link with .None
+        var bus = match taken {
+            Some(found): found
+            None: {
+                return
+            }
+        }
+        discard bus.Send($message)
+        self.Link = .Some(bus)
+    }
+}

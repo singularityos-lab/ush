@@ -9,145 +9,64 @@ on:
 permissions:
   contents: read
 
-env:
-  VERSION: 0.1.0
-  LDFLAGS: -X github.com/singularityos-lab/ush/internal/config.AppVersion=0.1.0
-
 jobs:
-  # Stage 1: formatting and static analysis. Fast gate, fails early.
-  lint:
+  check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: mirkobrombin/setup-foundation@b5c53478b1353a7138d07eb72bd785d2f309b5d3
         with:
-          go-version-file: go.mod
-          cache: true
-      - name: gofmt
+          foundation-version: 1.3.0
+      - uses: actions/checkout@v4
+        with:
+          repository: mirkobrombin/foundation-build
+          ref: ee67004c81394a2da46616a199ea145635c2deac
+          path: foundation-build
+      - name: Package tool
         run: |
-          unformatted=$(gofmt -l . | grep -v '^vendor/' || true)
-          if [ -n "$unformatted" ]; then
-            echo "These files are not gofmt-clean:"
-            echo "$unformatted"
-            exit 1
-          fi
-      - name: go vet
-        run: go vet ./...
-
-  # Stage 2: everything compiles.
-  build:
-    needs: lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - run: go build ./...
-
-  # Stage 3: unit tests under the race detector.
-  unit:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - run: go test -race ./...
-
-  # Stage 4: supply-chain and SAST. govulncheck gates; gosec is advisory.
-  security:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: govulncheck
+          foundationc build foundation-build -o "$RUNNER_TEMP/foundation"
+          rm -rf foundation-build
+      - name: Format
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
-          govulncheck ./...
-      - name: gosec (advisory)
-        continue-on-error: true
+          for member in core ush ush-broker; do
+            [ -d "$member" ] || continue
+            foundationc format --check "$member"
+          done
+      - name: Lint
         run: |
-          go install github.com/securego/gosec/v2/cmd/gosec@latest
-          gosec -severity high -confidence medium ./...
-
-  # Stage 5: integrity. Verifies module checksums and that the LD_PRELOAD
-  # shim's C source still compiles: the guest builds it at runtime, so it must
-  # not bit-rot.
-  integrity:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+          for member in core ush ush-broker; do
+            [ -d "$member" ] || continue
+            report=$(cd "$member" && foundationc lint . 2>&1) || { echo "$report"; exit 1; }
+            if printf '%s' "$report" | grep -q 'warning\[\|error\['; then
+              echo "$report"
+              exit 1
+            fi
+          done
+      - name: Test
+        run: "$RUNNER_TEMP/foundation" test core
+      - name: Build
+        run: "$RUNNER_TEMP/foundation" build . -o dist
+      - name: Shim source compiles
+        run: cc -shared -fPIC -o "$RUNNER_TEMP/ush-chown-shim.so" native/ush-chown-shim.c
+      - uses: actions/upload-artifact@v4
         with:
-          go-version-file: go.mod
-          cache: true
-      - name: go mod verify
-        run: go mod verify
-      - name: shim source compiles
-        run: |
-          cc -shared -fPIC -o /tmp/ush-chown-shim.so internal/preload/csrc/ush-chown-shim.c
-          echo "shim C source compiles cleanly"
+          name: ush-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
 
-  # Stage 6: adversarial end-to-end harness. Runs the secure ush profile under
-  # real namespaces and replays breach scenarios with the broker in AUTO mode.
-  # Needs unprivileged user namespaces (disabled by AppArmor on newer Ubuntu).
-  integration:
-    needs: unit
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-      - name: runtime deps
-        run: sudo apt-get update && sudo apt-get install -y dbus
-      - name: allow unprivileged user namespaces
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - name: red-team harness
-        run: make redteam
-
-  # Final stage: only if EVERY stage above passed, cross-compile the release
-  # binaries and upload them as artifacts.
   release:
-    needs: [lint, build, unit, security, integrity, integration]
+    needs: check
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/download-artifact@v4
         with:
-          go-version-file: go.mod
-          cache: true
-      - name: cross-compile (CGO-free)
-        run: |
-          mkdir -p dist
-          for arch in amd64 arm64; do
-            GOOS=linux GOARCH=$arch CGO_ENABLED=0 \
-              go build -ldflags "$LDFLAGS" -o "dist/ush-linux-$arch" ./cmd/ush
-            GOOS=linux GOARCH=$arch CGO_ENABLED=0 \
-              go build -ldflags "$LDFLAGS" -o "dist/ush-broker-linux-$arch" ./cmd/ush-broker
-          done
-          (cd dist && sha256sum * > SHA256SUMS)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ush-binaries-${{ github.sha }}
-          path: dist/
-          if-no-files-found: error
-      - name: Publish binaries to the release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+          name: ush-${{ github.sha }}
+          path: dist
+      - run: (cd dist && sha256sum * > SHA256SUMS)
+      - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
           fail_on_unmatched_files: true

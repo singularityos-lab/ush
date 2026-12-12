@@ -1,0 +1,8 @@
+format foundation.package/v1
+name ush
+version 0.2.0
+sdk ^1.1.0
+source src
+dependency ush.core 0.2.0 path ../core
+dependency linux ^0.2.16 registry foundation
+dependency texts ^0.1.13 registry foundation

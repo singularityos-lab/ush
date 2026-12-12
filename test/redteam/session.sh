@@ -41,7 +41,7 @@ start)
   mkdir -p "$BIN" "$RUNDIR" "$STATE/data" "$STATE/cfg/ush"
   chmod 700 "$RUNDIR"
 
-  ( cd "$ROOT" && go build -o "$BIN/ush" ./cmd/ush && go build -o "$BIN/ush-broker" ./cmd/ush-broker ) \
+  ( cd "$ROOT" && "${FOUNDATION:-foundation}" build . -o "$BIN" ) \
     || { echo "build failed"; exit 1; }
 
   cat >"$STATE/cfg/ush/config.json" <<JSON

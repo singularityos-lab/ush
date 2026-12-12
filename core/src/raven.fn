@@ -1,0 +1,444 @@
+package ush.core
+
+import std.bytes
+import std.format
+import std.fs
+import std.json
+import std.text
+import texts
+
+// A userspace view of stacked layers with copy-on-write semantics, without
+// kernel overlayfs. Lower layers are read-only and the last layer is the
+// writable upper one. Each loaded layer holds its root and the entries
+// directly inside it; files up to 64 KiB carry their content. A ".wh.<name>"
+// entry in the upper layer hides <name> in every layer.
+struct RavenVfs {
+    LayerNames texts.List
+    Writable texts.List
+    Layers texts.List
+    Paths texts.List
+    Directories texts.List
+    Sizes texts.List
+    Contents texts.List
+}
+
+// What Stat reports about one path.
+struct RavenInfo {
+    Name String
+    Directory bool
+    Size u64
+}
+
+// How a layer relates to the signed system baseline. Shadowed lists layer
+// files that also exist in the baseline, so the layer overrides an immutable
+// system file; Modified lists the shadowed ones whose content differs; New
+// lists layer files the baseline does not have. Each list is sorted.
+struct BaselineDiff {
+    Shadowed texts.List
+    Modified texts.List
+    New texts.List
+}
+
+// Every regular file of a layer directory, as guest-absolute paths such as
+// "/usr/bin/foo" and the hex SHA-256 of their content, in matching order.
+struct LayerHashes {
+    Paths texts.List
+    Sums texts.List
+}
+
+fn ravenContentLimit() u64 {
+    65536
+}
+
+// Loads lowers as read-only layers and upper as the writable one. A missing
+// upper directory starts as an empty layer; a missing lower is an error.
+fn NewRavenVfs(lowers texts.List, upper String) Result<RavenVfs, String> {
+    var vfs = RavenVfs {
+        LayerNames = texts.NewList()
+        Writable = texts.NewList()
+        Layers = texts.NewList()
+        Paths = texts.NewList()
+        Directories = texts.NewList()
+        Sizes = texts.NewList()
+        Contents = texts.NewList()
+    }
+    var index = 0
+    while index < lowers.Len() {
+        const lower = lowers.At(index)
+        index += 1
+        const loaded = loadRavenLayer(&vfs, lower, false)
+        if loaded != "" return .Err("loading layer " + lower + ": " + loaded)
+    }
+    const present = match fs.Exists(upper) {
+        Ok(found): found
+        Err(error): false
+    }
+    if present {
+        const loaded = loadRavenLayer(&vfs, upper, true)
+        if loaded != "" return .Err("loading upper layer: " + loaded)
+        return .Ok(vfs)
+    }
+    const layer = addRavenLayer(&vfs, upper, true)
+    addRavenEntry(&vfs, layer, "/", true, 0, "")
+    .Ok(vfs)
+}
+
+// Reports path from the highest layer that has it.
+fn RavenStat(vfs RavenVfs, path String) Result<RavenInfo, String> {
+    const key = RavenKey(path)
+    if ravenHidden(vfs, key) return .Err("stat " + path + ": no such file or directory")
+    const found = ravenFind(vfs, key)
+    if found < 0 return .Err("stat " + path + ": no such file or directory")
+    const size = texts.ParseUnsigned(vfs.Sizes.At(found), 10, 64) else {
+        return .Err("stat " + path + ": invalid size")
+    }
+    .Ok(RavenInfo {
+        Name = ravenBaseName(key)
+        Directory = vfs.Directories.At(found) == "1"
+        Size = size
+    })
+}
+
+// Returns the content of the file at path from the highest layer that has it.
+fn RavenReadFile(vfs RavenVfs, path String) Result<String, String> {
+    const key = RavenKey(path)
+    if ravenHidden(vfs, key) return .Err("open " + path + ": no such file or directory")
+    const found = ravenFind(vfs, key)
+    if found < 0 return .Err("open " + path + ": no such file or directory")
+    if vfs.Directories.At(found) == "1" return .Err(path + " is a directory")
+    .Ok(text.Copy(vfs.Contents.At(found)))
+}
+
+// Writes data to path in the upper layer, creating its directories there.
+fn RavenWriteFile(&vfs RavenVfs, path String, data String) Result<void, String> {
+    const upper = vfs.LayerNames.Len() - 1
+    if vfs.Writable.At(upper) != "1" return .Err("upper layer is read-only")
+    ravenWrite(&vfs, upper, RavenKey(path), data)
+    .Ok
+}
+
+// Hides path in every layer with a whiteout in the upper layer.
+fn RavenRemove(&vfs RavenVfs, path String) Result<void, String> {
+    const upper = vfs.LayerNames.Len() - 1
+    ravenWrite(&vfs, upper, ravenWhiteout(RavenKey(path)), "")
+    .Ok
+}
+
+// Lists the names inside path across every layer, the upper layer first.
+// A whiteout hides its name from the layers below it.
+fn RavenListDir(vfs RavenVfs, path String) texts.List {
+    const key = RavenKey(path)
+    var seen = texts.NewList()
+    var entries = texts.NewList()
+    var layer = vfs.LayerNames.Len() - 1
+    while layer >= 0 {
+        const directory = ravenFindIn(vfs, layer, key)
+        if directory < 0 || vfs.Directories.At(directory) != "1" {
+            layer -= 1
+            continue
+        }
+        var index = 0
+        while index < vfs.Paths.Len() {
+            const entry = index
+            index += 1
+            if vfs.Layers.At(entry) != ravenLayerId(layer) continue
+            const child = vfs.Paths.At(entry)
+            if child == key || RavenParent(child) != key continue
+            const name = ravenBaseName(child)
+            if text.StartsWith(name, ".wh.") {
+                seen.Append(texts.Slice(name, 4, text.ByteLen(name)))
+                continue
+            }
+            if seen.Contains(name) continue
+            entries.Append(text.Copy(name))
+            seen.Append(text.Copy(name))
+        }
+        layer -= 1
+    }
+    entries
+}
+
+// Turns a path into the key the view stores: absolute, clean, "/" for the
+// root.
+fn RavenKey(path String) String {
+    texts.CleanPath("/" + path)
+}
+
+// Returns the directory that holds key, "/" for the root itself.
+fn RavenParent(key String) String {
+    if key == "/" return "/"
+    texts.CleanPath(key + "/..")
+}
+
+// Returns the last element of key, "/" for the root.
+fn ravenBaseName(key String) String {
+    if key == "/" return "/"
+    var at = text.ByteLen(key)
+    while at > 0 && texts.ByteAt(key, at - 1) != 47 {
+        at -= 1
+    }
+    texts.Slice(key, at, text.ByteLen(key))
+}
+
+fn ravenWhiteout(key String) String {
+    RavenKey(RavenParent(key) + "/.wh." + ravenBaseName(key))
+}
+
+fn ravenHidden(vfs RavenVfs, key String) bool {
+    if key == "/" return false
+    ravenFindIn(vfs, vfs.LayerNames.Len() - 1, ravenWhiteout(key)) >= 0
+}
+
+fn ravenFind(vfs RavenVfs, key String) i32 {
+    var layer = vfs.LayerNames.Len() - 1
+    while layer >= 0 {
+        const found = ravenFindIn(vfs, layer, key)
+        if found >= 0 return found
+        layer -= 1
+    }
+    - 1
+}
+
+fn ravenFindIn(vfs RavenVfs, layer i32, key String) i32 {
+    const wanted = ravenLayerId(layer)
+    var index = 0
+    while index < vfs.Paths.Len() {
+        if vfs.Layers.At(index) == wanted && vfs.Paths.At(index) == key return index
+        index += 1
+    }
+    - 1
+}
+
+fn ravenLayerId(layer i32) String {
+    format.I32(layer)
+}
+
+fn ravenWrite(&vfs RavenVfs, layer i32, key String, data String) void {
+    const parent = RavenParent(key)
+    if parent != key && ravenFindIn(vfs, layer, parent) < 0 {
+        ravenWrite(&vfs, layer, parent, "")
+        vfs.Directories.Set(ravenFindIn(vfs, layer, parent), "1")
+    }
+    const found = ravenFindIn(vfs, layer, key)
+    if found >= 0 {
+        vfs.Contents.Set(found, text.Copy(data))
+        vfs.Sizes.Set(found, format.U64(text.ByteLen(data)))
+        return
+    }
+    addRavenEntry(&vfs, layer, key, false, text.ByteLen(data), data)
+}
+
+fn addRavenLayer(&vfs RavenVfs, name String, writable bool) i32 {
+    vfs.LayerNames.Append(text.Copy(name))
+    vfs.Writable.Append(if writable { "1" } else { "0" })
+    vfs.LayerNames.Len() - 1
+}
+
+fn addRavenEntry(
+    &vfs RavenVfs,
+    layer i32,
+    key String,
+    directory bool,
+    size u64,
+    content String
+) void {
+    vfs.Layers.Append(ravenLayerId(layer))
+    vfs.Paths.Append(text.Copy(key))
+    vfs.Directories.Append(if directory { "1" } else { "0" })
+    vfs.Sizes.Append(format.U64(size))
+    vfs.Contents.Append(text.Copy(content))
+}
+
+fn ravenKind(path String) String {
+    const kind = fs.Kind(path) else {
+        return "unreadable"
+    }
+    match kind {
+        Missing: "missing"
+        File: "file"
+        Directory: "directory"
+        SymbolicLink: "link"
+        Other: "other"
+    }
+}
+
+fn loadRavenLayer(&vfs RavenVfs, directory String, writable bool) String {
+    const kind = ravenKind(directory)
+    if kind == "unreadable" return "cannot read " + directory
+    if kind == "missing" return directory + ": no such file or directory"
+    const layer = addRavenLayer(&vfs, directory, writable)
+    const isDirectory = kind == "directory"
+    addRavenEntry(&vfs, layer, "/", isDirectory, ravenSize(directory), "")
+    if !isDirectory return ""
+    const names = Names(directory)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const path = directory + "/" + name
+        const childKind = ravenKind(path)
+        if childKind == "unreadable" || childKind == "missing" continue
+        const childDirectory = childKind == "directory"
+        const size = ravenSize(path)
+        var content = ""
+        if !childDirectory && size <= ravenContentLimit() {
+            content = match fs.ReadTextSync(path, ravenContentLimit()) {
+                Ok(found): found
+                Err(error): ""
+            }
+        }
+        addRavenEntry(&vfs, layer, "/" + name, childDirectory, size, content)
+    }
+    ""
+}
+
+fn ravenSize(path String) u64 {
+    match fs.Size(path) {
+        Ok(found): found
+        Err(error): 0
+    }
+}
+
+// Hashes every regular file below dir. Symbolic links, whiteouts and other
+// non-regular entries are skipped, and so is anything that cannot be read.
+fn HashLayer(dir String) LayerHashes {
+    var hashes = LayerHashes { Paths = texts.NewList() Sums = texts.NewList() }
+    hashTree(&hashes, dir, "")
+    hashes
+}
+
+fn hashTree(&hashes LayerHashes, root String, relative String) void {
+    const names = Names(root + relative)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const inner = relative + "/" + name
+        const kind = ravenKind(root + inner)
+        if kind == "directory" {
+            hashTree(&hashes, root, inner)
+            continue
+        }
+        if kind != "file" || text.StartsWith(name, ".wh.") continue
+        const sum = FileSha256(root + inner) else {
+            continue
+        }
+        hashes.Paths.Append(text.Copy(inner))
+        hashes.Sums.Append($sum)
+    }
+}
+
+// Returns the lowercase hex SHA-256 of the content of path.
+fn FileSha256(path String) Result<String, String> {
+    const content = fs.ReadBytesSync(path, 17179869184) else {
+        return .Err("cannot read " + path)
+    }
+    const digest = bytes.SumSha256(content) else {
+        return .Err("cannot hash " + path)
+    }
+    const alphabet = "0123456789abcdef"
+    var result = ""
+    var index usize = 0
+    while index < 32 {
+        const value = u64.From(digest[index])
+        result = result + texts.Slice(alphabet, value / 16, value / 16 + 1) +
+            texts.Slice(alphabet, value % 16, value % 16 + 1)
+        index += 1
+    }
+    .Ok(result)
+}
+
+// Hashes layerDir and compares it with the baseline JSON written when the OS
+// is built, {"files": {"<path>": "<sha256>"}}. The caller verifies the
+// baseline signature first; this only computes the differences.
+fn DiffAgainstBaseline(layerDir String, baselinePath String) Result<BaselineDiff, String> {
+    const source = fs.ReadTextSync(baselinePath, 268435456) else {
+        return .Err("read baseline: cannot read " + baselinePath)
+    }
+    const baseline = ParseBaseline(source) else reason {
+        return .Err("parse baseline: " + reason)
+    }
+    .Ok(CompareWithBaseline(HashLayer(layerDir), baseline))
+}
+
+// Reads the "files" object of a baseline into paths and sums in matching
+// order.
+fn ParseBaseline(source String) Result<LayerHashes, String> {
+    const parsed = json.Parse(source) else {
+        return .Err("invalid JSON")
+    }
+    var root = match parsed {
+        Object(found): found
+        _: {
+            return .Err("not an object")
+        }
+    }
+    var baseline = LayerHashes { Paths = texts.NewList() Sums = texts.NewList() }
+    var files = match root.Take("files") {
+        Some(value): match value {
+            Object(found): found
+            Null: {
+                return .Ok(baseline)
+            }
+            _: {
+                return .Err("files is not an object")
+            }
+        }
+        None: {
+            return .Ok(baseline)
+        }
+    }
+    var more = true
+    while more {
+        match files.PopFront() {
+            Some(entry): {
+                const json.ObjectEntry { Key as key Value as value } = entry
+                match value {
+                    Text(sum): {
+                        baseline.Paths.Append(text.Copy(key))
+                        baseline.Sums.Append(text.Copy(sum))
+                    }
+                    _: {
+                        return .Err("hash of " + key + " is not a string")
+                    }
+                }
+            }
+            None: {
+                more = false
+            }
+        }
+    }
+    .Ok(baseline)
+}
+
+// Sorts the files of a layer against the baseline into shadowed, modified and
+// new.
+fn CompareWithBaseline(layer LayerHashes, baseline LayerHashes) BaselineDiff {
+    var shadowed = texts.NewList()
+    var modified = texts.NewList()
+    var fresh = texts.NewList()
+    var index = 0
+    while index < layer.Paths.Len() {
+        const path = layer.Paths.At(index)
+        const sum = layer.Sums.At(index)
+        index += 1
+        var at = 0
+        var found = -1
+        while at < baseline.Paths.Len() {
+            if baseline.Paths.At(at) == path {
+                found = at
+                break
+            }
+            at += 1
+        }
+        if found < 0 {
+            fresh.Append(text.Copy(path))
+            continue
+        }
+        shadowed.Append(text.Copy(path))
+        if baseline.Sums.At(found) != sum {
+            modified.Append(text.Copy(path))
+        }
+    }
+    BaselineDiff { Shadowed = shadowed.Sorted() Modified = modified.Sorted() New = fresh.Sorted() }
+}

@@ -1,0 +1,469 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.fs
+import std.text
+import texts
+
+struct GuestFs {
+    Root String
+    LayerDir String
+    SessionId String
+    RuntimeDir String
+    HomeDir String
+    ToolsDir String
+    UserToolsDir String
+    ExtraBinds texts.List
+    TrustedDevDirs texts.List
+    Developer bool
+
+    fn at(self, path String) String {
+        self.Root + path
+    }
+}
+
+fn SetupGuest(guest GuestFs) String {
+    const steps = texts.Fields(
+        "dirs private tmp systemd system etc var home alias pkg usr extra trusted " +
+        "devices runtime wayland pasted bwrap exec pivot"
+    )
+    var index = 0
+    while index < steps.Len() {
+        const step = steps.At(index)
+        index += 1
+        const failure = guestStep(guest, step)
+        if failure != "" return step + ": " + failure
+    }
+    ""
+}
+
+fn guestStep(guest GuestFs, step String) String {
+    if step == "dirs" return guestDirectories(guest)
+    if step == "private" return mountFailure(linux.Mount("", "/", "", privateTree(), ""))
+    if step == "tmp" return guestTemporary(guest)
+    if step == "systemd" {
+        guestSystemd(guest)
+        return ""
+    }
+    if step == "system" return guestSystem(guest)
+    if step == "etc" return guestEtc(guest)
+    if step == "var" return guestVar(guest)
+    if step == "home" return guestHome(guest)
+    guestLateStep(guest, step)
+}
+
+fn guestLateStep(guest GuestFs, step String) String {
+    if step == "alias" {
+        aliasLegacyHome(guest)
+        return ""
+    }
+    if step == "pkg" return guestPkgLayer(guest)
+    if step == "usr" {
+        guestBash(guest, guestUsr(guest))
+        return ""
+    }
+    if step == "extra" {
+        applyExtraBinds(guest)
+        return ""
+    }
+    if step == "trusted" {
+        bindTrustedDevDirs(guest)
+        return ""
+    }
+    if step == "devices" {
+        guestDevices(guest)
+        return ""
+    }
+    if step == "runtime" return guestRuntime(guest)
+    if step == "wayland" {
+        bindAbsoluteWayland(guest)
+        return ""
+    }
+    if step == "pasted" {
+        bindPastedFiles(guest)
+        return ""
+    }
+    if step == "bwrap" {
+        shimBwrap(guest)
+        return ""
+    }
+    if step == "exec" return guestExec(guest)
+    if step == "pivot" return guestPivot(guest)
+    "unknown step"
+}
+
+fn mountFailure(result Result<void, linux.Error>) String {
+    match result {
+        Ok: ""
+        Err(error): linux.Describe(error)
+    }
+}
+
+fn guestDirectories(guest GuestFs) String {
+    const names = texts.Fields(
+        "proc run tmp sys dev dev/dri dev/pts usr lib lib64 bin sbin etc var root old_root"
+    )
+    if !MakeTree(guest.Root, 493) return "cannot create " + guest.Root
+    var index = 0
+    while index < names.Len() {
+        const path = guest.at("/" + names.At(index))
+        index += 1
+        if !MakeTree(path, 493) return "cannot create " + path
+    }
+    if guest.HomeDir != "" && !MakeTree(guest.at(guest.HomeDir), 493) {
+        return "cannot create the home"
+    }
+    if guest.RuntimeDir != "" && !MakeTree(guest.at(guest.RuntimeDir), 448) {
+        return "cannot create the runtime dir"
+    }
+    ""
+}
+
+fn guestTemporary(guest GuestFs) String {
+    const hidden = linux.NoSetUser() | linux.NoDevices()
+    const proc = mountFailure(
+        linux.Mount("proc", guest.at("/proc"), "proc", hidden | linux.NoExecute(), "")
+    )
+    if proc != "" return "proc: " + proc
+    const run = mountFailure(linux.Mount("tmpfs", guest.at("/run"), "tmpfs", hidden, "mode=755"))
+    if run != "" return "run: " + run
+    mountFailure(linux.Mount("tmpfs", guest.at("/tmp"), "tmpfs", hidden, "mode=1777"))
+}
+
+fn guestSystemd(guest GuestFs) void {
+    if !IsDirectory("/run/systemd") return
+    const target = guest.at("/run/systemd")
+    discard MakeTree(target, 493)
+    discard Bind("/run/systemd", target, true)
+}
+
+fn guestSystem(guest GuestFs) String {
+    const tops = texts.Fields("/usr /bin /sbin /lib /lib64")
+    var index = 0
+    while index < tops.Len() {
+        const top = tops.At(index)
+        index += 1
+        if !Exists(top) continue
+        const target = guest.at(top)
+        if IsLink(top) {
+            const pointed = linux.ReadLink(top) else {
+                continue
+            }
+            discard linux.RemoveEmptyDirectory(target)
+            discard linux.SymbolicLink(pointed, target)
+            continue
+        }
+        const bound = mountFailure(Bind(top, target, true))
+        if bound != "" return top + ": " + bound
+    }
+    const sys = guest.at("/sys")
+    const sealed = linux.NoSetUser() | linux.NoDevices() | linux.NoExecute()
+    if guest.Developer {
+        discard linux.Mount("tmpfs", sys, "tmpfs", sealed, "mode=0755")
+        const parts = texts.Fields("devices dev class bus block firmware")
+        var at = 0
+        while at < parts.Len() {
+            const part = parts.At(at)
+            at += 1
+            if !Exists("/sys/" + part) continue
+            discard MakeTree(sys + "/" + part, 493)
+            discard Bind("/sys/" + part, sys + "/" + part, true)
+        }
+        discard MakeTree(sys + "/fs/cgroup", 493)
+        discard linux.Mount("cgroup2", sys + "/fs/cgroup", "cgroup2", sealed, "")
+        return ""
+    }
+    const mounted = mountFailure(linux.Mount("sysfs", sys, "sysfs", sealed | linux.ReadOnly(), ""))
+    if mounted == "" return ""
+    discard Bind("/sys", sys, true)
+    ""
+}
+
+fn guestEtc(guest GuestFs) String {
+    const etc = guest.at("/etc")
+    const made = mountTmpfs(etc, "mode=755")
+    if made != "" return made
+    const files = texts.Fields(
+        "passwd shadow group gshadow subuid subgid hosts hostname resolv.conf nsswitch.conf " +
+        "os-release lsb-release debian_version timezone locale.gen locale.conf environment " +
+        "ld.so.conf ld.so.cache machine-id fstab mtab login.defs shells debconf.conf localtime"
+    )
+    var index = 0
+    while index < files.Len() {
+        const name = files.At(index)
+        index += 1
+        if !Exists("/etc/" + name) continue
+        CopyEntry("/etc/" + name, etc + "/" + name)
+    }
+    fixResolver(etc + "/resolv.conf")
+    DeriveShadowFiles(etc)
+    const folders = texts.Fields(
+        "apt dpkg pam.d security systemd dbus-1 xdg profile.d default ld.so.conf.d ssl " +
+        "ca-certificates alternatives fonts X11 fnsh"
+    )
+    index = 0
+    while index < folders.Len() {
+        const name = folders.At(index)
+        index += 1
+        if !IsDirectory("/etc/" + name) continue
+        CopyEntry("/etc/" + name, etc + "/" + name)
+    }
+    ""
+}
+
+// Gives the guest the shadow and gshadow files Debian maintainer scripts
+// expect (passwd's postinst runs shadowconfig, which chowns both) when the host
+// keeps none. Every account and group gets a locked entry, so the guest view
+// matches the host's database and grants no password.
+fn DeriveShadowFiles(etc String) void {
+    deriveShadowFile(etc + "/passwd", etc + "/shadow", false)
+    deriveShadowFile(etc + "/group", etc + "/gshadow", true)
+}
+
+fn deriveShadowFile(source String, target String, groups bool) void {
+    if Exists(target) || IsLink(target) return
+    const content = fs.ReadTextSync(source, 4194304) else {
+        return
+    }
+    const lines = texts.Lines(content)
+    var out = ""
+    var index = 0
+    while index < lines.Len() {
+        const line = lines.At(index)
+        index += 1
+        if line == "" || text.StartsWith(line, "#") continue
+        const fields = texts.Split(line, 58)
+        const name = fields.At(0)
+        if name == "" continue
+        out += shadowEntry(name, fields, groups)
+    }
+    discard linux.WriteWhole(target, bytes.FromText(out))
+    discard linux.ChangeMode(target, 416)
+}
+
+fn shadowEntry(name String, fields texts.List, groups bool) String {
+    if !groups return name + ":*::0:99999:7:::\n"
+    if fields.Len() > 3 return name + ":!::" + fields.At(3) + "\n"
+    name + ":!::\n"
+}
+
+fn fixResolver(path String) void {
+    const content = fs.ReadTextSync(path, 65536) else {
+        return
+    }
+    if !text.Contains(content, "nameserver 127.0.0.53") return
+    discard linux.RemovePath(path)
+    discard linux.WriteWhole(path, bytes.FromText("nameserver 10.0.2.3\n"))
+}
+
+fn guestVar(guest GuestFs) String {
+    const target = guest.at("/var")
+    if overlayOnto(guest.LayerDir + "/persistent/var", "/var", target) {
+        ensureVarWritable(target)
+        bindLiveVar(target)
+        return ""
+    }
+    const made = mountTmpfs(target, "mode=755")
+    if made != "" return made
+    seedVarFallback(target)
+    bindLiveVar(target)
+    ""
+}
+
+fn bindLiveVar(target String) void {
+    const live = "/var/lib/singularity"
+    if !IsDirectory(live) return
+    discard MakeTree(target + "/lib/singularity", 493)
+    discard Bind(live, target + "/lib/singularity", true)
+}
+
+fn overlayOnto(base String, lower String, target String) bool {
+    const upper = base + "/upper"
+    const work = base + "/work"
+    if !MakeTree(upper, 493) || !MakeTree(work, 493) return false
+    const options = "lowerdir=" + lower + ",upperdir=" + upper + ",workdir=" + work
+    const first = mountFailure(linux.Mount("overlay", target, "overlay", 0, options + ",userxattr"))
+    if first == "" return true
+    mountFailure(linux.Mount("overlay", target, "overlay", 0, options)) == ""
+}
+
+fn guestHome(guest GuestFs) String {
+    if guest.HomeDir == "" return ""
+    var name = "home"
+    if guest.Developer {
+        name = "dev-home"
+    }
+    const private = guest.LayerDir + "/persistent/" + name
+    const fresh = !Exists(private)
+    if !MakeTree(private, 448) return "cannot create " + private
+    if fresh && IsDirectory("/etc/skel") {
+        CopyTree("/etc/skel", private)
+    }
+    const target = guest.at(guest.HomeDir)
+    if !MakeTree(target, 493) return "cannot create " + target
+    const bound = mountFailure(Bind(private, target, false))
+    if bound != "" return bound
+    const entries = Names(guest.HomeDir)
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        if text.StartsWith(entry, ".") continue
+        const source = guest.HomeDir + "/" + entry
+        if !IsDirectory(source) continue
+        if isTrustedDevDir(guest, source) continue
+        const inside = target + "/" + entry
+        discard MakeTree(inside, 493)
+        if guest.Developer && sharedData(entry) {
+            migrateIsolatedWrites(guest, source, inside)
+            match Bind(source, inside, false) {
+                Ok: {}
+                Err(error): {
+                    discard Bind(source, inside, true)
+                }
+            }
+            continue
+        }
+        const key = overlayBaseKey(guest, inside)
+        if overlayOnto(guest.LayerDir + "/persistent/overlay/" + key, source, inside) continue
+        discard Bind(source, inside, true)
+    }
+    ""
+}
+
+fn sharedData(name String) bool {
+    texts.Fields("Documents Downloads Music Pictures Videos").Contains(name)
+}
+
+fn guestDevices(guest GuestFs) void {
+    const dev = guest.at("/dev")
+    guestNodes(guest, dev)
+    guestDeviceFolders(guest, dev)
+    if Exists("/dev/net/tun") {
+        discard MakeTree(dev + "/net", 493)
+        if Touch(dev + "/net/tun") {
+            discard Bind("/dev/net/tun", dev + "/net/tun", false)
+        }
+    }
+    if guest.Developer {
+        guestSerialPorts(dev)
+    }
+    guestTerminals(dev)
+    discard MakeTree(dev + "/shm", 1023)
+    discard mountTmpfs(dev + "/shm", "mode=1777")
+}
+
+fn guestNodes(guest GuestFs, dev String) void {
+    var nodes = texts.Fields("null zero full urandom random tty ntsync")
+    if guest.Developer {
+        nodes.Append("fuse")
+        nodes.Append("kvm")
+    }
+    var index = 0
+    while index < nodes.Len() {
+        const node = nodes.At(index)
+        index += 1
+        if !Exists("/dev/" + node) continue
+        if !Touch(dev + "/" + node) continue
+        discard Bind("/dev/" + node, dev + "/" + node, false)
+    }
+}
+
+fn guestDeviceFolders(guest GuestFs, dev String) void {
+    var folders = texts.Fields("dri snd")
+    if guest.Developer {
+        folders.Append("bus/usb")
+    }
+    var index = 0
+    while index < folders.Len() {
+        const folder = folders.At(index)
+        index += 1
+        if !IsDirectory("/dev/" + folder) continue
+        discard MakeTree(dev + "/" + folder, 493)
+        discard Bind("/dev/" + folder, dev + "/" + folder, false)
+    }
+}
+
+fn guestSerialPorts(dev String) void {
+    const names = Names("/dev")
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if !text.StartsWith(name, "ttyUSB") && !text.StartsWith(name, "ttyACM") continue
+        if Touch(dev + "/" + name) {
+            discard Bind("/dev/" + name, dev + "/" + name, false)
+        }
+    }
+}
+
+fn guestTerminals(dev String) void {
+    const options = texts.Fields("newinstance,ptmxmode=0666,mode=620 newinstance,ptmxmode=0666")
+    var index = 0
+    while index < options.Len() {
+        const option = options.At(index)
+        index += 1
+        const mounted = mountFailure(
+            linux.Mount("devpts", dev + "/pts", "devpts", noSetUserOrExecute(), option)
+        )
+        if mounted != "" continue
+        discard linux.RemovePath(dev + "/ptmx")
+        discard linux.SymbolicLink("pts/ptmx", dev + "/ptmx")
+        return
+    }
+    discard Bind("/dev/pts", dev + "/pts", false)
+    if Touch(dev + "/ptmx") {
+        discard Bind("/dev/ptmx", dev + "/ptmx", false)
+    }
+}
+
+fn guestRuntime(guest GuestFs) String {
+    if guest.RuntimeDir == "" || !IsDirectory(guest.RuntimeDir) return ""
+    const inside = guest.at(guest.RuntimeDir)
+    const host = guest.RuntimeDir + "/ush"
+    if !MakeTree(host, 448) return "cannot create " + host
+    if !MakeTree(inside + "/ush", 448) return "cannot create the guest ush runtime dir"
+    const bound = mountFailure(Bind(host, inside + "/ush", false))
+    if bound != "" return bound
+    const sockets = texts.Fields("wayland-0 wayland-1 pipewire-0 pulse")
+    var index = 0
+    while index < sockets.Len() {
+        const name = sockets.At(index)
+        index += 1
+        const source = guest.RuntimeDir + "/" + name
+        if !Exists(source) continue
+        const target = inside + "/" + name
+        if IsDirectory(source) {
+            discard MakeTree(target, 448)
+        }
+        if !IsDirectory(source) && !Touch(target) continue
+        discard Bind(source, target, false)
+    }
+    ""
+}
+
+fn guestPivot(guest GuestFs) String {
+    const tree = linux.BindMount() | linux.Recursive()
+    const bound = mountFailure(linux.Mount(guest.Root, guest.Root, "", tree, ""))
+    if bound != "" return bound
+    const pivoted = mountFailure(linux.PivotRoot(guest.Root, guest.Root + "/old_root"))
+    if pivoted != "" return pivoted
+    discard linux.ChangeDirectory("/")
+    discard linux.Unmount("/old_root", linux.Detach())
+    discard linux.RemoveEmptyDirectory("/old_root")
+    ""
+}
+
+fn privateTree() u64 {
+    linux.Private() | linux.Recursive()
+}
+
+fn noSetUserOrExecute() u64 {
+    linux.NoSetUser() | linux.NoExecute()
+}
+
+fn mountTmpfs(target String, options String) String {
+    const flags = linux.NoSetUser() | linux.NoDevices()
+    mountFailure(linux.Mount("tmpfs", target, "tmpfs", flags, options))
+}

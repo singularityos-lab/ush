@@ -1,0 +1,71 @@
+package ush.broker
+
+import linux
+import std.collections
+import std.text
+import texts
+import ush.core
+
+fn main() i32 {
+    match linux.DenyDumping() {
+        Ok: {}
+        Err(error): Note("deny dumping: " + linux.Describe(error))
+    }
+    const signals = linux.WatchSignals("2 15") else error {
+        Note("watch signals: " + linux.Describe(error))
+        return 1
+    }
+    const loaded = core.LoadConfig()
+    const config = match loaded {
+        Ok(found): found
+        Err(reason): {
+            Note("config: " + reason)
+            return 1
+        }
+    }
+    const storage = text.Copy(config.StorageDir)
+    if !core.MakeTree(storage, 448) {
+        Note("storage: cannot create " + storage)
+        return 1
+    }
+    const socket = core.BrokerSocketPath()
+    if !core.MakeTree(core.DirName(socket), 448) {
+        Note("broker: socket dir: cannot create " + core.DirName(socket))
+        return 1
+    }
+    discard linux.RemovePath(socket)
+    const listener = linux.ListenLocal(socket) else error {
+        Note("broker: listen " + socket + ": " + linux.Describe(error))
+        return 1
+    }
+    match linux.ChangeMode(socket, 384) {
+        Ok: {}
+        Err(error): Note("broker: chmod socket: " + linux.Describe(error))
+    }
+    const poller = linux.NewPoller() else error {
+        Note("broker: poller: " + linux.Describe(error))
+        return 1
+    }
+    var broker = Broker {
+        StorageDir = text.Copy(storage)
+        Policy = core.LoadPolicy(core.PolicyPath(storage))
+        Auto = NewAutoDecider()
+        Started = linux.MonotonicMicroseconds()
+        Jobs = collections.NewQueue<Job>()
+        Waiters = collections.NewQueue<Waiter>()
+        Clients = collections.NewQueue<Client>()
+        Opened = collections.NewQueue<i32>()
+        Tasks = collections.NewQueue<Chore>()
+        Runs = collections.NewQueue<CpakRun>()
+        Sessions = texts.NewList()
+        NextJob = 0
+        Link = ConnectSession()
+        Poller = poller
+    }
+    Note("broker: started on " + socket)
+    broker.Serve(listener, signals)
+    linux.CloseDescriptor(listener)
+    discard linux.RemovePath(socket)
+    0
+}
+

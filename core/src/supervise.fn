@@ -1,0 +1,430 @@
+package ush.core
+
+import std.bytes
+import std.format
+import std.text
+import texts
+
+struct SupervisorSettings {
+    Developer bool
+    Isolated bool
+    Simple bool
+    Home String
+    Session String
+    Shell i32
+    Shares texts.List
+    Trusted texts.List
+
+    fn Copy(self) SupervisorSettings {
+        SupervisorSettings {
+            Developer = self.Developer
+            Isolated = self.Isolated
+            Simple = self.Simple
+            Home = text.Copy(self.Home)
+            Session = text.Copy(self.Session)
+            Shell = self.Shell
+            Shares = copyList(self.Shares)
+            Trusted = copyList(self.Trusted)
+        }
+    }
+}
+
+fn copyList(list texts.List) texts.List {
+    var copied = texts.NewList()
+    var index = 0
+    while index < list.Len() {
+        copied.Append(text.Copy(list.At(index)))
+        index += 1
+    }
+    copied
+}
+
+struct Verdict {
+    Kind String
+    Category String
+    Resource String
+    Reason String
+    App String
+    Path String
+    Mode u32
+
+    fn Copy(self) Verdict {
+        Verdict {
+            Kind = text.Copy(self.Kind)
+            Category = text.Copy(self.Category)
+            Resource = text.Copy(self.Resource)
+            Reason = text.Copy(self.Reason)
+            App = text.Copy(self.App)
+            Path = text.Copy(self.Path)
+            Mode = self.Mode
+        }
+    }
+}
+
+fn verdictOf(kind String) Verdict {
+    Verdict {
+        Kind = text.Copy(kind)
+        Category = ""
+        Resource = ""
+        Reason = ""
+        App = ""
+        Path = ""
+        Mode = 0
+    }
+}
+
+fn Allowed() Verdict {
+    verdictOf("continue")
+}
+
+fn Refused() Verdict {
+    verdictOf("refuse")
+}
+
+fn Asking(category String, resource String, reason String, app String) Verdict {
+    var verdict = verdictOf("ask")
+    verdict.Category = text.Copy(category)
+    verdict.Resource = text.Copy(resource)
+    verdict.Reason = text.Copy(reason)
+    verdict.App = text.Copy(app)
+    verdict
+}
+
+fn NotifySocketPath(runtime String, session String) String {
+    runtime + "/ush/ush-seccomp-" + session + ".sock"
+}
+
+fn HandedCalls() texts.List {
+    texts.Fields(
+        "execve execveat socket connect open openat openat2 creat mount " +
+        "chmod fchmod fchmodat fchmodat2 unlink unlinkat rmdir rename renameat renameat2"
+    )
+}
+
+fn NotifyRefusedCalls(developer bool) texts.List {
+    if developer return texts.Fields("ptrace kexec_load kexec_file_load")
+    texts.Fields(
+        "ptrace kexec_load kexec_file_load bpf setns " +
+        "open_tree move_mount fsopen fsconfig fsmount fspick mount_setattr"
+    )
+}
+
+fn HostBackedShares(home String, developer bool, extraBinds texts.List) texts.List {
+    var shares = texts.NewList()
+    if developer && home != "" {
+        const data = texts.Fields("Documents Downloads Music Pictures Videos")
+        var index = 0
+        while index < data.Len() {
+            shares.Append(home + "/" + data.At(index))
+            index += 1
+        }
+    }
+    var index = 0
+    while index < extraBinds.Len() {
+        const parts = texts.Split(texts.Trim(extraBinds.At(index)), 58)
+        index += 1
+        if parts.Len() >= 3 && parts.At(2) == "rw" && parts.At(1) != "" {
+            shares.Append(text.Copy(parts.At(1)))
+        }
+    }
+    shares
+}
+
+fn CallKind(name String) String {
+    if name == "execve" || name == "execveat" return "exec"
+    if name == "socket" return "socket"
+    if name == "connect" return "connect"
+    if name == "open" || name == "openat" || name == "openat2" || name == "creat" return "open"
+    if name == "mount" return "mount"
+    if name == "chmod" || name == "fchmod" return "chmod"
+    if name == "fchmodat" || name == "fchmodat2" return "chmod"
+    if name == "unlink" || name == "unlinkat" || name == "rmdir" return "delete"
+    if name == "rename" || name == "renameat" || name == "renameat2" return "rename"
+    ""
+}
+
+fn SensitiveHostPort(port u32) bool {
+    if port == 22 || port == 23 || port == 25 || port == 111 || port == 631 return true
+    if port == 5037 || port == 5353 || port == 6566 || port == 2375 || port == 2376 return true
+    if port == 5432 || port == 3306 || port == 6379 || port == 27017 return true
+    if port >= 6000 && port <= 6063 return true
+    port >= 6463 && port <= 6472
+}
+
+fn SafeDevicePath(path String) bool {
+    if text.StartsWith(path, "/dev/shm/") || text.StartsWith(path, "/dev/fd/") return true
+    if text.StartsWith(path, "/dev/pts/") return true
+    texts.Fields(
+        "/dev /dev/ /dev/tty /dev/ptmx /dev/shm /dev/fd /dev/pts /dev/stdin /dev/stdout " +
+        "/dev/stderr /dev/null /dev/zero /dev/urandom /dev/random /dev/full"
+    ).Contains(path)
+}
+
+fn DeviceCapability(path String) String {
+    if text.StartsWith(path, "/dev/video") || text.StartsWith(path, "/dev/v4l") return "camera"
+    if text.StartsWith(path, "/dev/snd") || path == "/dev/dsp" return "microphone"
+    if text.StartsWith(path, "/dev/audio") return "microphone"
+    if text.StartsWith(path, "/dev/dri") || text.StartsWith(path, "/dev/nvidia") return "gpu"
+    if text.StartsWith(path, "/dev/input") return "input"
+    if text.StartsWith(path, "/dev/bus/usb") || text.StartsWith(path, "/dev/ttyUSB") return "usb"
+    if text.StartsWith(path, "/dev/ttyACM") return "usb"
+    ""
+}
+
+fn CapabilityLabel(capability String) String {
+    if capability == "camera" return "Camera"
+    if capability == "microphone" return "Microphone"
+    if capability == "gpu" return "GPU / graphics acceleration"
+    if capability == "input" return "input devices"
+    if capability == "usb" return "USB devices"
+    "a device"
+}
+
+fn HomeAlias(path String) String {
+    if text.StartsWith(path, "/var/home/") {
+        return "/home/" + texts.Slice(path, 10, text.ByteLen(path))
+    }
+    text.Copy(path)
+}
+
+fn UnderAny(path String, prefixes texts.List) bool {
+    const clean = HomeAlias(texts.CleanPath(path))
+    var index = 0
+    while index < prefixes.Len() {
+        const prefix = HomeAlias(texts.CleanPath(prefixes.At(index)))
+        index += 1
+        if prefix == "" continue
+        if clean == prefix || text.StartsWith(clean, prefix + "/") return true
+        if prefix == "/" return true
+    }
+    false
+}
+
+fn SocketVerdict(
+    settings SupervisorSettings,
+    domain i32,
+    kind i32,
+    protocol i32,
+    program String,
+    brokered bool
+) Verdict {
+    if domain == 38 return Refused()
+    const raw = (kind & 15) == 3
+    if !raw || (domain != 2 && domain != 10 && domain != 17) return Allowed()
+    if settings.Developer || !brokered return Allowed()
+    Asking(
+        "network",
+        "raw-socket",
+        program + " wants a raw socket (domain=" + format.I32(domain) + " proto=" +
+        format.I32(protocol) + ")",
+        ""
+    )
+}
+
+struct Destination {
+    Family u32
+    Address String
+    Port u32
+    Loopback bool
+}
+
+fn ParseDestination(data bytes.Bytes) Option<Destination> {
+    const length = data.Len() else {
+        return .None
+    }
+    if length < 2 return .None
+    const low = data.At(0) else {
+        return .None
+    }
+    const high = data.At(1) else {
+        return .None
+    }
+    const family = byteWide(low) + byteWide(high) * 256
+    if family != 2 && family != 10 return .None
+    if family == 2 && length < 8 return .None
+    if family == 10 && length < 24 return .None
+    const portHigh = data.At(2) else {
+        return .None
+    }
+    const portLow = data.At(3) else {
+        return .None
+    }
+    const port = byteWide(portHigh) * 256 + byteWide(portLow)
+    if family == 2 {
+        const quad = dottedQuad(data, 4) else {
+            return .None
+        }
+        const first = data.At(4) else {
+            return .None
+        }
+        const loopback = byteWide(first) == 127
+        return .Some(Destination { Family = 2 Address = quad Port = port Loopback = loopback })
+    }
+    var groups = texts.NewList()
+    var values = texts.NewList()
+    var index u64 = 8
+    while index < 24 {
+        const left = data.At(index) else {
+            return .None
+        }
+        const right = data.At(index + 1) else {
+            return .None
+        }
+        const value = u64.From(byteWide(left) * 256 + byteWide(right))
+        groups.Append(hexText(value))
+        values.Append(format.U64(value))
+        index += 2
+    }
+    if mappedIPv4(values) {
+        const quad = dottedQuad(data, 20) else {
+            return .None
+        }
+        const first = data.At(20) else {
+            return .None
+        }
+        const mapped = byteWide(first) == 127
+        return .Some(Destination { Family = 10 Address = quad Port = port Loopback = mapped })
+    }
+    const loopback = texts.Join(values, ",") == "0,0,0,0,0,0,0,1"
+    const address = compressedIPv6(groups, values)
+    .Some(Destination { Family = 10 Address = address Port = port Loopback = loopback })
+}
+
+fn dottedQuad(data bytes.Bytes, offset u64) Result<String, String> {
+    var address = ""
+    var index u64 = 0
+    while index < 4 {
+        const part = data.At(offset + index) else {
+            return .Err("short address")
+        }
+        if index > 0 {
+            address = address + "."
+        }
+        address = address + format.U32(byteWide(part))
+        index += 1
+    }
+    .Ok(address)
+}
+
+fn hexText(value u64) String {
+    const digits = "0123456789abcdef"
+    if value == 0 return "0"
+    var rest = value
+    var out = ""
+    while rest > 0 {
+        const digit = rest % 16
+        out = texts.Slice(digits, digit, digit + 1) + out
+        rest = rest / 16
+    }
+    out
+}
+
+fn mappedIPv4(values texts.List) bool {
+    if values.Len() != 8 return false
+    values.At(0) == "0" && values.At(1) == "0" && values.At(2) == "0" && values.At(3) == "0" &&
+        values.At(4) == "0" && values.At(5) == "65535"
+}
+
+fn compressedIPv6(groups texts.List, values texts.List) String {
+    var bestStart = -1
+    var bestLength = 0
+    var runStart = -1
+    var index = 0
+    while index <= 8 {
+        const zero = index < 8 && values.At(index) == "0"
+        if zero && runStart < 0 {
+            runStart = index
+        }
+        if !zero && runStart >= 0 {
+            const length = index - runStart
+            if length > bestLength {
+                bestStart = runStart
+                bestLength = length
+            }
+            runStart = -1
+        }
+        index += 1
+    }
+    if bestLength < 2 return texts.Join(groups, ":")
+    var head = texts.NewList()
+    var tail = texts.NewList()
+    var at = 0
+    while at < 8 {
+        if at < bestStart {
+            head.Append(text.Copy(groups.At(at)))
+        }
+        if at >= bestStart + bestLength {
+            tail.Append(text.Copy(groups.At(at)))
+        }
+        at += 1
+    }
+    texts.Join(head, ":") + "::" + texts.Join(tail, ":")
+}
+
+fn byteWide(value u64) u32 {
+    const wide = u32.From(value) else {
+        return 0
+    }
+    wide
+}
+
+fn ConnectVerdict(
+    settings SupervisorSettings,
+    destination Destination,
+    program String,
+    brokered bool
+) Verdict {
+    if destination.Loopback {
+        if settings.Isolated return Allowed()
+        if SensitiveHostPort(destination.Port) return Refused()
+    }
+    if settings.Simple || settings.Developer || !brokered return Allowed()
+    const resource = destination.Address + ":" + format.U32(destination.Port)
+    Asking("network", "tcp://" + resource, program + " -> connect to " + resource, "")
+}
+
+fn OpenVerdict(
+    settings SupervisorSettings,
+    path String,
+    flags u64,
+    program String,
+    executable String,
+    brokered bool
+) Verdict {
+    if !text.StartsWith(path, "/dev/") return Allowed()
+    if SafeDevicePath(path) || (flags & 65536) != 0 return Allowed()
+    if settings.Developer || !brokered return Allowed()
+    const access = if (flags & 3) != 0 { "write" } else { "read" }
+    const capability = DeviceCapability(path)
+    if settings.Simple && capability != "" {
+        return Asking(
+            "cap." + capability,
+            executable,
+            program + " wants to use the " + CapabilityLabel(capability),
+            executable
+        )
+    }
+    Asking("device", path, program + " wants " + access + " access to " + path, executable)
+}
+
+fn MountVerdict(
+    settings SupervisorSettings,
+    target String,
+    program String,
+    enforce bool,
+    brokered bool
+) Verdict {
+    if !enforce || settings.Developer || !brokered return Allowed()
+    Asking("filesystem", "mount:" + target, program + " -> mount filesystem at " + target, "")
+}
+
+fn ChmodVerdict(settings SupervisorSettings, path String, mode u32) Verdict {
+    if settings.Shares.Len() == 0 || path == "" return Allowed()
+    if (mode & 3657) == 0 return Allowed()
+    if !UnderAny(path, settings.Shares) return Allowed()
+    if UnderAny(path, settings.Trusted) return Allowed()
+    var verdict = verdictOf("strip")
+    verdict.Path = text.Copy(path)
+    verdict.Mode = mode & 511 & (4294967295 - 3657)
+    verdict
+}

@@ -1,0 +1,225 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.fs
+import std.json
+import std.text
+import texts
+
+// Where a layer keeps its files: the upper and work directories of the
+// overlay that shows it.
+struct Layer {
+    // Names the layer: persistent, or ephemeral-<session>.
+    Id String
+    // Holds the files the layer adds.
+    UpperDir String
+    // Is the overlay's work directory for UpperDir.
+    WorkDir String
+}
+
+// The package layers under <storage>/layers: one persistent layer, one
+// ephemeral layer for each session that asks for one, and the manifest of
+// the packages kept in the persistent layer.
+struct LayerManager {
+    // Is <storage>/layers.
+    BaseDir String
+
+    // Creates the persistent layer's directories if needed.
+    fn EnsurePersistent(self) Result<Layer, String> {
+        layerAt("persistent", self.BaseDir + "/persistent/pkg")
+    }
+
+    // Creates the ephemeral layer of a session.
+    fn NewEphemeral(self, session String) Result<Layer, String> {
+        layerAt("ephemeral-" + session, self.BaseDir + "/ephemeral/" + session)
+    }
+
+    // Deletes the ephemeral layer of a session and everything in it.
+    fn RemoveEphemeral(self, session String) void {
+        // A layer already gone, or one that cannot be read, has nothing
+        // left to remove.
+        discard fs.RemoveTree(self.BaseDir + "/ephemeral/" + session, 1048576, 128)
+    }
+
+    // Copies a session's ephemeral files into the persistent layer.
+    fn FreezeEphemeral(self, session String) void {
+        CopyTree(
+            self.BaseDir + "/ephemeral/" + session + "/upper",
+            self.PersistentUpper()
+        )
+    }
+
+    // Records a package as kept in the persistent layer, once.
+    fn AddPackage(self, name String) Result<void, String> {
+        const found = self.ListPackages() else why {
+            return .Err(why)
+        }
+        if listed(found, name) return .Ok
+        var packages = found
+        packages.Append(text.Copy(name))
+        self.saveManifest(packages)
+    }
+
+    // Forgets a package of the persistent layer.
+    fn RemovePackage(self, name String) Result<void, String> {
+        const packages = self.ListPackages() else why {
+            return .Err(why)
+        }
+        var kept = texts.NewList()
+        var index = 0
+        while index < packages.Len() {
+            if !packages.Is(index, name) {
+                kept.Append(text.Copy(packages.At(index)))
+            }
+            index += 1
+        }
+        self.saveManifest(kept)
+    }
+
+    // Lists the packages of the persistent layer, in the order they came.
+    fn ListPackages(self) Result<texts.List, String> {
+        const path = self.manifestPath()
+        if !Exists(path) return .Ok(texts.NewList())
+        const source = fs.ReadTextSync(path, 16777216) else {
+            return .Err("cannot read " + path)
+        }
+        packagesOf(source, path)
+    }
+
+    // Is where the persistent layer keeps its files.
+    fn PersistentUpper(self) String {
+        self.BaseDir + "/persistent/pkg/upper"
+    }
+
+    // Is the directory dpkg installs into.
+    fn PkgRootDir(self) String {
+        self.BaseDir + "/persistent/pkgroot"
+    }
+
+    // Lists every path in the persistent layer, relative to it, parents
+    // before what they hold.
+    fn Diff(self) texts.List {
+        var found = texts.NewList()
+        walkInto(self.PersistentUpper(), "", &found)
+        found
+    }
+
+    fn manifestPath(self) String {
+        self.BaseDir + "/persistent/manifest.json"
+    }
+
+    fn saveManifest(self, packages texts.List) Result<void, String> {
+        const path = self.manifestPath()
+        discard MakeTree(DirName(path), 493)
+        const written = linux.WriteWhole(path, bytes.FromText(ManifestText(packages)))
+        match written {
+            Ok: .Ok
+            Err(error): .Err("cannot write " + path + ": " + linux.Describe(error))
+        }
+    }
+}
+
+// Opens the layers kept under a storage directory.
+fn NewLayerManager(storage String) LayerManager {
+    LayerManager { BaseDir = storage + "/layers" }
+}
+
+// Writes a package manifest the way the Go ush writes it.
+fn ManifestText(packages texts.List) String {
+    if packages.Len() == 0 return "{\n  \"packages\": []\n}"
+    var shown = "{\n  \"packages\": [\n"
+    var index = 0
+    while index < packages.Len() {
+        shown = shown + "    " + quoted(packages.At(index))
+        index += 1
+        if index < packages.Len() {
+            shown = shown + ","
+        }
+        shown = shown + "\n"
+    }
+    shown + "  ]\n}"
+}
+
+fn layerAt(id String, base String) Result<Layer, String> {
+    const layer = Layer {
+        Id = text.Copy(id)
+        UpperDir = base + "/upper"
+        WorkDir = base + "/work"
+    }
+    if !MakeTree(layer.UpperDir, 493) return .Err("layer: mkdir " + layer.UpperDir)
+    if !MakeTree(layer.WorkDir, 493) return .Err("layer: mkdir " + layer.WorkDir)
+    .Ok(layer)
+}
+
+fn packagesOf(source String, path String) Result<texts.List, String> {
+    const parsed = json.Parse(source) else {
+        return .Err(path + " is not valid JSON")
+    }
+    var root = match parsed {
+        Object(object): object
+        _: {
+            return .Err(path + " must hold a JSON object")
+        }
+    }
+    var packages = texts.NewList()
+    match root.Take("packages") {
+        Some(value): match value {
+            Array(items): {
+                var list = items
+                var more = true
+                while more {
+                    match list.PopFront() {
+                        Some(item): match item {
+                            Text(name): packages.Append(text.Copy(name))
+                            _: {}
+                        }
+                        None: {
+                            more = false
+                        }
+                    }
+                }
+            }
+            _: {}
+        }
+        None: {}
+    }
+    .Ok(packages)
+}
+
+fn quoted(value String) String {
+    const shown = json.Stringify(.Text(text.Copy(value))) else {
+        return "\"\""
+    }
+    shown
+}
+
+fn listed(list texts.List, value String) bool {
+    var index = 0
+    while index < list.Len() {
+        if list.Is(index, value) return true
+        index += 1
+    }
+    false
+}
+
+fn walkInto(root String, relative String, &found texts.List) void {
+    var directory = text.Copy(root)
+    if relative != "" {
+        directory = root + "/" + relative
+    }
+    const names = Names(directory)
+    var index = 0
+    while index < names.Len() {
+        var entry = text.Copy(names.At(index))
+        if relative != "" {
+            entry = relative + "/" + names.At(index)
+        }
+        index += 1
+        found.Append(text.Copy(entry))
+        const path = root + "/" + entry
+        if IsDirectory(path) && !IsLink(path) {
+            walkInto(root, entry, &found)
+        }
+    }
+}

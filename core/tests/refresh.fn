@@ -1,0 +1,29 @@
+package ush.core
+
+test "mountinfo lines give the mount, its parent and its type" {
+    const line = "412 398 0:61 / /usr/bin rw,relatime shared:5 - fuse.fuse-overlayfs fuse rw"
+    const entry = ParseMountLine(line)
+    expect(entry.Valid)
+    expect(entry.Id == 412 && entry.Parent == 398)
+    expect(entry.Point == "/usr/bin" && entry.Kind == "fuse.fuse-overlayfs")
+    const plain = ParseMountLine("30 25 0:5 /bwrap /usr/bin/bwrap ro - erofs /dev/mapper/vroot ro")
+    expect(plain.Valid && plain.Parent == 25 && plain.Kind == "erofs")
+    expect(!ParseMountLine("12 1 0:5 / /proc").Valid)
+    expect(!ParseMountLine("x 1 0:5 / /proc rw - proc proc rw").Valid)
+}
+
+test "mountinfo paths lose their octal escapes" {
+    expect(UnescapeMountPath("/usr/share") == "/usr/share")
+    expect(UnescapeMountPath("/media/My\\040Disk") == "/media/My Disk")
+    expect(UnescapeMountPath("/a\\011b") == "/a\tb")
+    expect(UnescapeMountPath("/back\\134slash") == "/back\\slash")
+    expect(UnescapeMountPath("/trailing\\04") == "/trailing\\04")
+}
+
+test "only direct children of /usr are refreshed" {
+    expect(directUsrChild("/usr/bin"))
+    expect(!directUsrChild("/usr/bin/bwrap"))
+    expect(!directUsrChild("/usr"))
+    expect(!directUsrChild("/usr/"))
+    expect(!directUsrChild("/run/ush/usr-lower"))
+}

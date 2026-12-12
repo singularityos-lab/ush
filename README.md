@@ -45,8 +45,9 @@ Host (immutable Linux, base-system agnostic)
 ## Usage
 
 ```bash
-ush                  # open an interactive shell in the guest
-ush -c "command"     # run a command and return
+ush                  # open an interactive fnsh shell in the guest
+ush -c "command"     # run a command through fnsh-sh-compact and return
+ush script.sh        # run a script the same way
 ush -v               # verbose (info-level logs)
 
 dsh                  # developer profile (podman/distrobox capable)
@@ -155,7 +156,7 @@ builtins simply report it as unavailable).
 ### Testing
 
 ```bash
-make test        # Go unit tests
+make test        # unit tests
 make redteam     # adversarial end-to-end harness (replays breach scenarios)
 make test-dsh    # nested-container smoke test (run from a dsh session)
 ```

@@ -1,0 +1,314 @@
+package ush.broker
+
+import linux
+import std.text
+import ush.core
+
+methods Broker {
+    fn proceed(&self, work Chore, answer Answer) void {
+        var running = work.Copy()
+        const kind = text.Copy(running.Kind)
+        if kind == "SdbStatus" {
+            self.Answer(running.Reply, sdbStatusResponse(answer))
+            return
+        }
+        if kind == "SetSdbEnabled" {
+            self.proceedSdbSwitch(running, answer)
+            return
+        }
+        if kind == "SixStatus" {
+            var response = core.EmptyResponse()
+            response.Decision = "off"
+            if answer.Reached && answer.Ok {
+                response.Ok = true
+                response.Decision = text.Copy(answer.State)
+            }
+            self.Answer(running.Reply, response)
+            return
+        }
+        if kind == "SetSixEnabled" {
+            self.proceedSix(running, answer)
+            return
+        }
+        if kind == "Reboot" || kind == "PowerOff" {
+            var command = "session-reboot"
+            if kind == "PowerOff" {
+                command = "session-poweroff"
+            }
+            if !answer.Reached {
+                self.Answer(running.Reply, core.FailureResponse(answer.Failure))
+                return
+            }
+            if !answer.Ok {
+                self.Answer(running.Reply, core.FailureResponse("init control: " + command + ": " +
+                        AtomError(answer)))
+                return
+            }
+            var response = core.EmptyResponse()
+            response.Ok = true
+            self.Answer(running.Reply, response)
+            return
+        }
+        if kind == "BootloaderLockState" {
+            self.Answer(running.Reply, lockResponse(answer))
+            return
+        }
+        if kind == "SetBootloaderUnlockArmed" {
+            self.proceedArm(running, answer)
+            return
+        }
+        self.proceedElevation(running, answer)
+    }
+
+    fn proceedSdbSwitch(&self, work Chore, answer Answer) void {
+        var running = work.Copy()
+        const enable = running.Request.Enable
+        if running.Step == 0 {
+            if !answer.Reached || !answer.Ok {
+                self.auditSdb(enable, "error", "service_undetermined", running.Origin)
+                self.Answer(running.Reply, sdbResponse(false, !enable, sdbMessage("control")))
+                return
+            }
+            if answer.State == "unknown" || answer.State == "not-found" {
+                self.auditSdb(enable, "deny", "service_absent", running.Origin)
+                self.Answer(running.Reply, sdbResponse(false, !enable, sdbMessage("absent")))
+                return
+            }
+            running.Step = 1
+            var command = "sdb-disable"
+            if enable {
+                command = "sdb-enable"
+            }
+            self.talk(running, AtomBridgeSocket(), atomCommand(command), true)
+            return
+        }
+        running.Flag = !answer.Reached || !answer.Ok
+        if running.Flag {
+            var reason = text.Copy(answer.Failure)
+            if answer.Reached {
+                reason = AtomError(answer)
+            }
+            Note("sdb switch failed: " + reason)
+        }
+        running.Step = 2
+        const now = linux.MonotonicMicroseconds()
+        running.Until = now + Microseconds(5000)
+        self.settle(running, now)
+    }
+
+    fn settle(&self, work Chore, now u64) void {
+        var running = work.Copy()
+        const enable = running.Request.Enable
+        const observed = SdbObserved()
+        var known = false
+        var active = false
+        match observed {
+            Some(value): {
+                known = true
+                active = value
+            }
+            None: {}
+        }
+        if (!known || active != enable) && now < running.Until {
+            running.Descriptor = -1
+            running.Deadline = now + Microseconds(100)
+            self.Tasks.Enqueue($running)
+            return
+        }
+        if !known {
+            self.auditSdb(enable, "error", "state_unknown", running.Origin)
+            self.Answer(running.Reply, sdbResponse(false, !enable, sdbMessage("unknown")))
+            return
+        }
+        if active != enable {
+            self.auditSdb(enable, "error", "state_mismatch", running.Origin)
+            var message = sdbMessage("stop")
+            if enable {
+                message = sdbMessage("start")
+            }
+            self.Answer(running.Reply, sdbResponse(false, active, message))
+            return
+        }
+        var source = "switched"
+        if running.Flag {
+            source = "state_reached_with_error"
+        }
+        self.auditSdb(enable, "allow", source, running.Origin)
+        var message = sdbMessage("off")
+        if active {
+            message = sdbMessage("on")
+        }
+        self.Answer(running.Reply, sdbResponse(true, active, message))
+    }
+
+    fn proceedSix(&self, work Chore, answer Answer) void {
+        var running = work.Copy()
+        const enable = running.Request.Enable
+        if running.Step == 0 {
+            running.Note = "off"
+            if answer.Reached && answer.Ok {
+                running.Note = text.Copy(answer.State)
+            }
+            if running.Origin.Remote {
+                Note("kernel switch refused, request is not local")
+                self.Answer(running.Reply, sixResponse(false, running.Note, sdbMessage("remote")))
+                return
+            }
+            if !isOwner(running.Peer) {
+                self.Answer(running.Reply, sixResponse(false, running.Note,
+                        MessagePeerUnverified()))
+                return
+            }
+            running.Step = 1
+            var command = "six-disable"
+            if enable {
+                command = "six-enable"
+            }
+            self.talk(running, AtomBridgeSocket(), atomCommand(command), true)
+            return
+        }
+        if !answer.Reached {
+            self.Answer(running.Reply, sixResponse(false, running.Note, answer.Failure))
+            return
+        }
+        var command = "six-disable"
+        if enable {
+            command = "six-enable"
+        }
+        if !answer.Ok {
+            self.Answer(running.Reply, sixResponse(false, running.Note, "init control: " +
+                    command + ": " + AtomError(answer)))
+            return
+        }
+        Note("kernel switch to " + answer.State)
+        self.Answer(running.Reply, sixResponse((answer.State != "off") == enable, answer.State, ""))
+    }
+
+    fn proceedArm(&self, work Chore, answer Answer) void {
+        const deed = text.Copy(work.Note)
+        if !answer.Reached {
+            Note("bootloader unlock call failed: " + answer.Failure)
+            self.auditBootloader(deed, "error", "agent_call_failed", work.Origin)
+            self.Answer(work.Reply, armResponse(false, "", answer.Failure))
+            return
+        }
+        const parsed = armFromBody(answer.Body)
+        const reply = match parsed {
+            Some(found): found
+            None: {
+                self.auditBootloader(deed, "error", "agent_call_failed", work.Origin)
+                self.Answer(work.Reply, armResponse(false, "",
+                        "recovery agent: unparsable response"))
+                return
+            }
+        }
+        if !reply.Ok {
+            self.auditBootloader(deed, "deny", "agent_refused", work.Origin)
+            var reason = text.Copy(reply.Message)
+            if reason == "" {
+                reason = "no reason given"
+            }
+            self.Answer(work.Reply, armResponse(false, reply.Message,
+                    "recovery agent refused: " + reason))
+            return
+        }
+        Note("bootloader unlock consent changed: " + deed)
+        self.auditBootloader(deed, "allow", "agent_ok", work.Origin)
+        self.Answer(work.Reply, armResponse(true, reply.Message, ""))
+    }
+
+    fn proceedElevation(&self, work Chore, answer Answer) void {
+        const described = DescribeElevation(work.Request.Action, work.Request.Detail)
+        if !answer.Reached {
+            self.Answer(work.Reply, elevationResponse(false, "device root state unavailable: " +
+                    described.NeedsRoot + " refused"))
+            return
+        }
+        const state = lockedFromBody(answer.Body)
+        match state {
+            Some(found): {
+                if found.Locked {
+                    self.Answer(work.Reply, elevationResponse(false,
+                            "device is locked (not rooted): " + described.NeedsRoot + " refused"))
+                    return
+                }
+            }
+            None: {
+                self.Answer(work.Reply, elevationResponse(false,
+                        "device root state unavailable: " + described.NeedsRoot + " refused"))
+                return
+            }
+        }
+        self.askElevation(work)
+    }
+
+    fn auditSdb(self, enabled bool, decision String, source String, origin Origin) void {
+        var deed = "disable"
+        if enabled {
+            deed = "enable"
+        }
+        var entry = NewAuditEntry("", "sdb", "debug-bridge:" + deed)
+        entry.Decision = text.Copy(decision)
+        entry.Source = text.Copy(source)
+        entry.Origin = origin.AuditValue()
+        self.audit(entry)
+    }
+
+    fn auditBootloader(self, deed String, decision String, source String, origin Origin) void {
+        var entry = NewAuditEntry("", "bootloader", "unlock-consent:" + deed)
+        entry.Decision = text.Copy(decision)
+        entry.Source = text.Copy(source)
+        entry.Origin = origin.AuditValue()
+        self.audit(entry)
+    }
+}
+
+fn sdbStatusResponse(answer Answer) core.BrokerResponse {
+    const observed = SdbObserved()
+    var known = false
+    var active = false
+    match observed {
+        Some(value): {
+            known = true
+            active = value
+        }
+        None: {}
+    }
+    if !answer.Reached || !answer.Ok {
+        Note("sdb service state undetermined")
+        return sdbResponse(false, known && active, sdbMessage("control"))
+    }
+    if answer.State == "unknown" || answer.State == "not-found" {
+        return sdbResponse(false, known && active, sdbMessage("absent"))
+    }
+    if !known return sdbResponse(false, false, sdbMessage("unknown"))
+    if active return sdbResponse(true, true, sdbMessage("on"))
+    sdbResponse(true, false, sdbMessage("off"))
+}
+
+fn sixResponse(ok bool, state String, message String) core.BrokerResponse {
+    var response = core.EmptyResponse()
+    response.Ok = ok
+    response.Decision = text.Copy(state)
+    response.Message = text.Copy(message)
+    response
+}
+
+fn lockResponse(answer Answer) core.BrokerResponse {
+    if !answer.Reached {
+        Note("bootloader lock state unavailable: " + answer.Failure)
+        return core.FailureResponse(answer.Failure)
+    }
+    const state = lockedFromBody(answer.Body)
+    match state {
+        Some(found): {
+            var response = core.EmptyResponse()
+            response.Ok = true
+            response.Locked = found.Locked
+            response.UnlockArmed = found.UnlockArmed
+            response.UnlockCount = found.UnlockCount
+            response
+        }
+        None: core.FailureResponse("recovery agent: unparsable response")
+    }
+}

@@ -1,0 +1,397 @@
+package ush.broker
+
+import linux
+import std.bytes
+import std.text
+import texts
+import ush.core
+
+fn managementOnly() texts.List {
+    texts.Fields(
+        "SdbStatus SetSdbEnabled SdbAutoApprove SetSdbAutoApprove ResetSdbApprovals " +
+        "SixStatus SetSixEnabled Reboot PowerOff IsDirTrusted IsDevDirTrusted TrustDevDir " +
+        "UntrustDevDir TrustDirConfirmed"
+    )
+}
+
+fn isOwner(peer linux.Peer) bool {
+    peer.Known && peer.User == linux.UserId()
+}
+
+methods Broker {
+    fn handleSdb(&self, request core.BrokerRequest, reply Reply, peer linux.Peer) bool {
+        const method = text.Copy(request.Method)
+        if method == "SdbAutoApprove" {
+            var response = core.EmptyResponse()
+            response.Enabled = self.sdbAutoApprove()
+            self.Answer(reply, response)
+            return true
+        }
+        if method == "SetSdbAutoApprove" {
+            if request.Enable {
+                self.Policy.Set("sdb.trust", "auto-approve", "allow")
+            } else {
+                self.Policy.Remove("sdb.trust", "auto-approve")
+            }
+            self.Answer(reply, saved(self.save()))
+            return true
+        }
+        if method == "ResetSdbApprovals" {
+            var index = self.Policy.Len()
+            while index > 0 {
+                index -= 1
+                const rule = self.Policy.At(index)
+                if rule.Category == "sdb.trust" && rule.Resource != "auto-approve" {
+                    self.Policy.Remove(rule.Category, rule.Resource)
+                }
+            }
+            self.Sessions = texts.NewList()
+            self.Answer(reply, saved(self.save()))
+            return true
+        }
+        const known = texts.Fields(
+            "SdbStatus SetSdbEnabled SixStatus SetSixEnabled Reboot PowerOff " +
+            "BootloaderLockState SetBootloaderUnlockArmed SdbElevate"
+        )
+        if !known.Contains(method) return false
+        self.beginTask(NewChore(method, reply, request, peer))
+        true
+    }
+
+    fn sdbAutoApprove(self) bool {
+        match self.Policy.Check("sdb.trust", "auto-approve") {
+            Some(decision): decision == "allow"
+            None: false
+        }
+    }
+
+    fn beginTask(&self, work Chore) void {
+        var running = work.Copy()
+        const kind = text.Copy(running.Kind)
+        if kind == "SdbStatus" || kind == "SetSdbEnabled" {
+            if kind == "SetSdbEnabled" && !self.sdbSwitchAllowed(running) return
+            self.talk(running, AtomBridgeSocket(), atomCommand("sdb-status"), true)
+            return
+        }
+        if kind == "SixStatus" || kind == "SetSixEnabled" {
+            self.talk(running, AtomBridgeSocket(), atomCommand("six-status"), true)
+            return
+        }
+        if kind == "Reboot" || kind == "PowerOff" {
+            var command = "session-reboot"
+            if kind == "PowerOff" {
+                command = "session-poweroff"
+            }
+            self.talk(running, AtomBridgeSocket(), atomCommand(command), true)
+            return
+        }
+        if kind == "BootloaderLockState" {
+            self.talk(running, RecoverySocket(), httpRequest("GET", "/lock-state", ""), false)
+            return
+        }
+        if kind == "SetBootloaderUnlockArmed" {
+            self.beginArm(running)
+            return
+        }
+        self.beginElevation(running)
+    }
+
+    fn sdbSwitchAllowed(&self, work Chore) bool {
+        const enable = work.Request.Enable
+        if work.Origin.Remote {
+            Note("sdb switch refused, request is not local")
+            self.auditSdb(enable, "deny", "remote_origin_refused", work.Origin)
+            self.Answer(work.Reply, sdbResponse(false, observedOrFalse(), sdbMessage("remote")))
+            return false
+        }
+        if !isOwner(work.Peer) {
+            self.auditSdb(enable, "deny", "peer_unverified", work.Origin)
+            self.Answer(work.Reply, sdbResponse(false, observedOrFalse(), MessagePeerUnverified()))
+            return false
+        }
+        true
+    }
+
+    fn beginArm(&self, work Chore) void {
+        const armed = work.Request.Enable
+        var deed = "disarm"
+        if armed {
+            deed = "arm"
+        }
+        if armed && work.Origin.Remote {
+            self.auditBootloader(deed, "deny", "remote_origin_refused", work.Origin)
+            self.Answer(work.Reply, armResponse(false, MessageRemoteRefused(),
+                    "arming bootloader unlock is not permitted over the debug bridge"))
+            return
+        }
+        if !isOwner(work.Peer) {
+            self.auditBootloader(deed, "deny", "peer_unverified", work.Origin)
+            self.Answer(work.Reply, armResponse(false, MessagePeerUnverified(),
+                    "caller identity could not be verified"))
+            return
+        }
+        if armed && !PinWellFormed(work.Request.Pin) {
+            self.auditBootloader(deed, "deny", "pin_missing", work.Origin)
+            self.Answer(work.Reply, armResponse(false, MessagePinRequired(),
+                    "a PIN is required to arm bootloader unlock"))
+            return
+        }
+        var body = "{\"armed\":false}"
+        if armed {
+            body = "{\"armed\":true,\"pin\":" + texts.JSONText(work.Request.Pin) + "}"
+        }
+        var running = work.Copy()
+        running.Note = deed
+        self.talk(running, RecoverySocket(), httpRequest("POST", "/arm-unlock", body), false)
+    }
+
+    fn beginElevation(&self, work Chore) void {
+        var running = work.Copy()
+        if !running.Origin.Remote {
+            running.Origin = Origin { Remote = true Kind = "unknown" Label = "" }
+        }
+        const described = DescribeElevation(running.Request.Action, running.Request.Detail)
+        if !described.Valid {
+            self.Answer(running.Reply, elevationResponse(false, described.Refusal))
+            return
+        }
+        if described.NeedsRoot != "" {
+            running.Step = 1
+            self.talk(running, RecoverySocket(), httpRequest("GET", "/lock-state", ""), false)
+            return
+        }
+        self.askElevation(running)
+    }
+
+    fn askElevation(&self, work Chore) void {
+        const described = DescribeElevation(work.Request.Action, work.Request.Detail)
+        const session = text.Copy(work.Request.Session)
+        const rememberable = work.Origin.Kind == "sdb" && session != ""
+        if rememberable {
+            const source = self.sdbRemembered(session, work.Request.Action)
+            if source != "" {
+                var entry = NewAuditEntry(session, "sdb-elevate", described.Resource)
+                entry.Decision = "allow"
+                entry.Source = source
+                entry.Origin = work.Origin.AuditValue()
+                self.audit(entry)
+                self.Answer(work.Reply, elevationResponse(true, "granted"))
+                return
+            }
+        }
+        const reason = RemoteReason(described.Prompt, work.Origin, rememberable)
+        if self.Auto.Enabled {
+            var entry = NewAuditEntry(session, "sdb-elevate", described.Resource)
+            entry.Decision = "deny"
+            entry.Source = "remote_no_user"
+            entry.Origin = work.Origin.AuditValue()
+            entry.Reason = reason
+            self.audit(entry)
+            self.Answer(work.Reply, elevationResponse(false, "denied"))
+            return
+        }
+        var request = work.Request.Copy()
+        request.Resource = text.Copy(described.Resource)
+        const job = self.open("", permissionDialog("sdb-elevate", described.Resource, reason))
+        self.wait(job, work.Reply, request, work.Origin, work.Peer, core.SuggestScope("", ""))
+        self.advance(job)
+    }
+
+    fn completeElevation(&self, waiter Waiter, raw String) void {
+        const request = waiter.Request.Copy()
+        var decision = "deny"
+        if text.StartsWith(raw, "allow") {
+            decision = "allow"
+        }
+        var entry = NewAuditEntry(request.Session, "sdb-elevate", request.Resource)
+        entry.Decision = text.Copy(decision)
+        entry.Source = "remote_user_dialog"
+        entry.Origin = waiter.Origin.AuditValue()
+        self.audit(entry)
+        if decision != "allow" {
+            self.Answer(waiter.Reply, elevationResponse(false, "denied"))
+            return
+        }
+        const rememberable = waiter.Origin.Kind == "sdb" && request.Session != ""
+        if rememberable {
+            const key = sdbGrantKey(request.Session, request.Action)
+            if raw == "allow_always" {
+                self.Policy.Set("sdb.trust", key, "allow")
+                discard self.save()
+            }
+            if raw == "allow_session" && !self.Sessions.Contains(key) {
+                self.Sessions.Append(text.Copy(key))
+            }
+        }
+        self.Answer(waiter.Reply, elevationResponse(true, "granted"))
+    }
+
+    fn sdbRemembered(self, session String, deed String) String {
+        if session == "" return ""
+        if self.sdbAutoApprove() return "sdb_auto_approve"
+        const key = sdbGrantKey(session, deed)
+        match self.Policy.Check("sdb.trust", key) {
+            Some(decision): {
+                if decision == "allow" return "sdb_remembered_always"
+            }
+            None: {}
+        }
+        if self.Sessions.Contains(key) return "sdb_remembered_session"
+        ""
+    }
+
+    fn talk(&self, work Chore, socket String, payload String, framed bool) void {
+        var running = work.Copy()
+        running.Framed = framed
+        running.HeaderRead = 0
+        running.Length = 0
+        running.Collected = ""
+        var patience u64 = 5000
+        if framed {
+            patience = 70000
+        }
+        running.Deadline = linux.MonotonicMicroseconds() + Microseconds(patience)
+        const connected = linux.ConnectLocal(socket, 3000) else error {
+            var where = "recovery agent unreachable: "
+            if framed {
+                where = "init control unreachable at " + socket + ": "
+            }
+            self.proceed(running, unreached(where + linux.Describe(error)))
+            return
+        }
+        var data = bytes.FromText(payload)
+        if framed {
+            data = frameOf(payload)
+        }
+        match linux.WriteAll(connected, data) {
+            Ok: {}
+            Err(error): {
+                linux.CloseDescriptor(connected)
+                self.proceed(running, unreached("write: " + linux.Describe(error)))
+                return
+            }
+        }
+        running.Descriptor = connected
+        match self.Poller.Watch(connected, TokenOf(connected)) {
+            Ok: {}
+            Err(error): {
+                linux.CloseDescriptor(connected)
+                self.proceed(running, unreached("watch: " + linux.Describe(error)))
+                return
+            }
+        }
+        self.Tasks.Enqueue($running)
+    }
+
+    fn taskOutput(&self, descriptor i32) bool {
+        var count = self.Tasks.Len()
+        var handled = false
+        while count > 0 {
+            count -= 1
+            var work = match self.Tasks.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if handled || work.Descriptor != descriptor {
+                self.Tasks.Enqueue($work)
+                continue
+            }
+            handled = true
+            const done = readTask(&work)
+            match done {
+                Some(answer): {
+                    self.closeTask(&work)
+                    self.proceed(work, answer)
+                }
+                None: self.Tasks.Enqueue($work)
+            }
+        }
+        handled
+    }
+
+    fn closeTask(&self, &work Chore) void {
+        if work.Descriptor < 0 return
+        discard self.Poller.Forget(work.Descriptor)
+        linux.CloseDescriptor(work.Descriptor)
+        work.Descriptor = -1
+    }
+
+    fn taskWake(&self) u64 {
+        var soonest u64 = 0
+        var count = self.Tasks.Len()
+        while count > 0 {
+            count -= 1
+            const work = match self.Tasks.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if work.Deadline != 0 && (soonest == 0 || work.Deadline < soonest) {
+                soonest = work.Deadline
+            }
+            self.Tasks.Enqueue($work)
+        }
+        soonest
+    }
+
+    fn taskTick(&self, now u64) void {
+        var count = self.Tasks.Len()
+        while count > 0 {
+            count -= 1
+            var work = match self.Tasks.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if work.Deadline == 0 || now < work.Deadline {
+                self.Tasks.Enqueue($work)
+                continue
+            }
+            if work.Descriptor < 0 {
+                self.settle(work, now)
+                continue
+            }
+            self.closeTask(&work)
+            var reason = "recovery agent: timed out"
+            if work.Framed {
+                reason = "init control: read: timed out"
+            }
+            self.proceed(work, unreached(reason))
+        }
+    }
+}
+
+fn observedOrFalse() bool {
+    match SdbObserved() {
+        Some(active): active
+        None: false
+    }
+}
+
+fn sdbResponse(ok bool, active bool, message String) core.BrokerResponse {
+    var response = core.EmptyResponse()
+    response.Ok = ok
+    response.Trusted = ok
+    response.Enabled = active
+    response.Message = text.Copy(message)
+    response
+}
+
+fn armResponse(ok bool, message String, failure String) core.BrokerResponse {
+    var response = core.EmptyResponse()
+    response.Ok = ok
+    response.Message = text.Copy(message)
+    response.Error = text.Copy(failure)
+    response
+}
+
+fn elevationResponse(granted bool, reason String) core.BrokerResponse {
+    var response = core.EmptyResponse()
+    response.Ok = granted
+    response.Message = text.Copy(reason)
+    response
+}

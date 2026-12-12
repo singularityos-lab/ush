@@ -1,0 +1,687 @@
+package ush.broker
+
+import busservice
+import linux
+import std.collections
+import std.io
+import std.text
+import texts
+import ush.core
+
+enum DialogKind {
+    Permission
+    Confirm
+    Choice
+    DeveloperShell
+}
+
+struct Dialog {
+    Kind DialogKind
+    Category String
+    Resource String
+    Reason String
+    Title String
+    Body String
+    AllowLabel String
+    BlockLabel String
+
+    fn Copy(self) Dialog {
+        Dialog {
+            Kind = self.Kind
+            Category = text.Copy(self.Category)
+            Resource = text.Copy(self.Resource)
+            Reason = text.Copy(self.Reason)
+            Title = text.Copy(self.Title)
+            Body = text.Copy(self.Body)
+            AllowLabel = text.Copy(self.AllowLabel)
+            BlockLabel = text.Copy(self.BlockLabel)
+        }
+    }
+}
+
+struct Job {
+    Id u64
+    Key String
+    Dialog Dialog
+    Stage i32
+    PortalSerial u32
+    Process i32
+    Output i32
+    Collected String
+    Deadline u64
+
+    fn Copy(self) Job {
+        Job {
+            Id = self.Id
+            Key = text.Copy(self.Key)
+            Dialog = self.Dialog.Copy()
+            Stage = self.Stage
+            PortalSerial = self.PortalSerial
+            Process = self.Process
+            Output = self.Output
+            Collected = text.Copy(self.Collected)
+            Deadline = self.Deadline
+        }
+    }
+}
+
+struct Reply {
+    Client i32
+    KeepOpen bool
+    Serial u32
+    Sender String
+    Member String
+    NoReply bool
+
+    fn Copy(self) Reply {
+        Reply {
+            Client = self.Client
+            KeepOpen = self.KeepOpen
+            Serial = self.Serial
+            Sender = text.Copy(self.Sender)
+            Member = text.Copy(self.Member)
+            NoReply = self.NoReply
+        }
+    }
+}
+
+struct Waiter {
+    Job u64
+    Reply Reply
+    Request core.BrokerRequest
+    Origin Origin
+    Peer linux.Peer
+    Scope core.Scope
+
+    fn Copy(self) Waiter {
+        Waiter {
+            Job = self.Job
+            Reply = self.Reply.Copy()
+            Request = self.Request.Copy()
+            Origin = self.Origin.Copy()
+            Peer = self.Peer
+            Scope = self.Scope.Copy()
+        }
+    }
+}
+
+struct Client {
+    Descriptor i32
+    Buffer String
+    Peer linux.Peer
+}
+
+struct Broker {
+    StorageDir String
+    Policy core.PolicyEngine
+    Auto AutoDecider
+    Started u64
+    Jobs own collections.Queue<Job>
+    Waiters own collections.Queue<Waiter>
+    Clients own collections.Queue<Client>
+    Opened own collections.Queue<i32>
+    Tasks own collections.Queue<Chore>
+    Runs own collections.Queue<CpakRun>
+    Sessions texts.List
+    NextJob u64
+    Link Option<own busservice.Bus>
+    Poller own linux.Poller
+
+    fn auditFolder(self) String {
+        self.StorageDir + "/audit"
+    }
+
+    fn audit(self, entry AuditEntry) void {
+        WriteAudit(self.auditFolder(), entry)
+    }
+
+    fn save(self) Result<void, String> {
+        self.Policy.Save()
+    }
+
+    fn findJob(&self, key String) u64 {
+        var found u64 = 0
+        var count = self.Jobs.Len()
+        while count > 0 {
+            count -= 1
+            const job = match self.Jobs.Dequeue() {
+                Some(found): found
+                None: {
+                    break
+                }
+            }
+            if job.Key != "" && job.Key == key {
+                found = job.Id
+            }
+            self.Jobs.Enqueue($job)
+        }
+        found
+    }
+
+    fn wait(
+        &self,
+        job u64,
+        reply Reply,
+        request core.BrokerRequest,
+        origin Origin,
+        peer linux.Peer,
+        scope core.Scope
+    ) void {
+        self.Waiters.Enqueue(Waiter {
+            Job = job
+            Reply = reply.Copy()
+            Request = request.Copy()
+            Origin = origin.Copy()
+            Peer = peer
+            Scope = scope.Copy()
+        })
+    }
+
+    fn open(&self, key String, dialog Dialog) u64 {
+        self.NextJob += 1
+        const id = self.NextJob
+        self.Jobs.Enqueue(Job {
+            Id = id
+            Key = text.Copy(key)
+            Dialog = dialog.Copy()
+            Stage = 0
+            PortalSerial = 0
+            Process = -1
+            Output = -1
+            Collected = ""
+            Deadline = 0
+        })
+        id
+    }
+
+    fn Handle(&self, request core.BrokerRequest, reply Reply, peer linux.Peer) void {
+        const method = text.Copy(request.Method)
+        if method == "RequestPermission" {
+            self.requestPermission(request, reply, peer)
+            return
+        }
+        if method == "Cpak" {
+            self.serveCpak(request, reply, peer)
+            return
+        }
+        if self.handleQuick(request, reply, peer) return
+        if self.handleDirs(request, reply) return
+        if self.handleConfirmed(request, reply, peer) return
+        if self.handleSdb(request, reply, peer) return
+        self.Answer(reply, core.FailureResponse("unknown method: " + method))
+    }
+
+    fn handleQuick(&self, request core.BrokerRequest, reply Reply, peer linux.Peer) bool {
+        const method = text.Copy(request.Method)
+        if method == "DenyApp" {
+            self.Policy.Remove("app:" + request.App, "*")
+            Note("app untrusted: " + request.App)
+            self.Answer(reply, saved(self.save()))
+            return true
+        }
+        if method == "IsAppTrusted" {
+            var response = core.EmptyResponse()
+            response.Trusted = self.appTrusted(request.App)
+            self.Answer(reply, response)
+            return true
+        }
+        if method == "DenyLan" {
+            self.Policy.Remove("lan", "local-network")
+            self.Answer(reply, saved(self.save()))
+            return true
+        }
+        if method == "LanStatus" {
+            var response = core.EmptyResponse()
+            response.Trusted = core.LanShared(self.Policy)
+            self.Answer(reply, response)
+            return true
+        }
+        if method == "UntrustDir" {
+            self.Policy.Remove("devdir", request.Resource)
+            self.Policy.Remove("devdir-dev", request.Resource)
+            Note("developer directory untrusted: " + request.Resource)
+            self.Answer(reply, saved(self.save()))
+            return true
+        }
+        if method == "ListDevDirs" {
+            var response = core.EmptyResponse()
+            response.Permissions = self.listDevDirs(request.Enable)
+            self.Answer(reply, response)
+            return true
+        }
+        if method == "DevShellStatus" {
+            var response = core.EmptyResponse()
+            response.Policy = core.DeveloperPolicy(core.SystemPolicyFiles())
+            response.Enabled = self.developerAllowed()
+            self.Answer(reply, response)
+            return true
+        }
+        if method == "SetDevShellEnabled" {
+            const files = core.SystemPolicyFiles()
+            match core.SetDeveloperEnabled(files, self.StorageDir, request.Enable) {
+                Ok: self.Answer(reply, core.EmptyResponse())
+                Err(reason): self.Answer(reply, core.FailureResponse(reason))
+            }
+            return true
+        }
+        if method == "ListPermissions" {
+            var response = core.EmptyResponse()
+            response.Permissions = self.listPermissions()
+            self.Answer(reply, response)
+            return true
+        }
+        if method == "OpenURI" {
+            self.Answer(reply, self.openURI(request.Resource))
+            return true
+        }
+        false
+    }
+
+    fn handleDirs(&self, request core.BrokerRequest, reply Reply) bool {
+        const method = text.Copy(request.Method)
+        if method == "UntrustDevDir" {
+            self.Policy.Remove("devdir-dev", request.Resource)
+            self.Answer(reply, saved(self.save()))
+            return true
+        }
+        if method == "IsDirTrusted" {
+            var response = core.EmptyResponse()
+            response.Trusted = self.dirTrusted(request.Resource, "devdir")
+            self.Answer(reply, response)
+            return true
+        }
+        if method == "IsDevDirTrusted" {
+            var response = core.EmptyResponse()
+            response.Trusted = self.dirTrusted(request.Resource, "devdir-dev")
+            self.Answer(reply, response)
+            return true
+        }
+        if method == "TrustDevDir" || method == "TrustDirConfirmed" {
+            var category = "devdir"
+            if method == "TrustDevDir" {
+                category = "devdir-dev"
+            }
+            self.Answer(reply, failed(self.trustDirAs(request.Resource, category)))
+            return true
+        }
+        false
+    }
+
+    fn handleConfirmed(&self, request core.BrokerRequest, reply Reply, peer linux.Peer) bool {
+        const method = text.Copy(request.Method)
+        const none = core.SuggestScope("", "")
+        if method == "AllowApp" {
+            const body = "Grant ALL permissions to this application?\n\n" +
+                DialogSafe(request.App) +
+                "\n\nIt will no longer prompt for network, device or filesystem access."
+            const job = self.open("", confirmDialog("USH - Trust application", body))
+            self.wait(job, reply, request, ParseOrigin(""), peer, none)
+            self.advance(job)
+            return true
+        }
+        if method == "TrustDir" {
+            if request.Resource == "" {
+                self.Answer(reply, core.FailureResponse("empty path"))
+                return true
+            }
+            const real = linux.ResolvePath(request.Resource) else error {
+                self.Answer(reply, core.FailureResponse("resolve trust path: " +
+                        linux.Describe(error)))
+                return true
+            }
+            var resolved = request.Copy()
+            resolved.Resource = text.Copy(real)
+            const body = "Give the sandbox FULL host access to this directory?\n\n" +
+                DialogSafe(real) + "\n\nExecutables and git hooks the sandbox writes here " +
+                "will be able to run on your host. Only do this for directories you actively " +
+                "develop in."
+            const job = self.open("", confirmDialog("USH - Trust developer directory", body))
+            self.wait(job, reply, resolved, ParseOrigin(""), peer, none)
+            self.advance(job)
+            return true
+        }
+        if method == "AllowLan" {
+            const body = "Let ush use this computer's network directly?\n\nPrograms in the " +
+                "sandbox will be able to accept connections from other devices on your local " +
+                "network and announce themselves there, for example Spotify Connect, AirPlay " +
+                "or a development server. They will also reach services that only listen on " +
+                "this computer.\n\nIt applies to new ush sessions; run 'restart' in the open ones."
+            const job = self.open("", confirmDialog("USH - Share the local network", body))
+            self.wait(job, reply, request, ParseOrigin(""), peer, none)
+            self.advance(job)
+            return true
+        }
+        if method == "RevokePermission" {
+            const body = "Remove the saved permission rule for:\n\nCategory: " +
+                DialogSafe(request.Category) + "\nResource: " + DialogSafe(request.Resource)
+            const job = self.open("", confirmDialog("USH - Revoke permission", body))
+            self.wait(job, reply, request, ParseOrigin(""), peer, none)
+            self.advance(job)
+            return true
+        }
+        if method == "ConfirmDelete" {
+            const body = request.App + " is deleting many files in " + request.Resource +
+                ".\n\nIt is paused until you choose. Block it if you did not start this."
+            var dialog = confirmDialog("Many files are being deleted", body)
+            dialog.Kind = .Choice
+            dialog.AllowLabel = "Allow"
+            dialog.BlockLabel = "Block and Stop"
+            const job = self.open("", dialog)
+            self.wait(job, reply, request, ParseOrigin(""), peer, none)
+            self.advance(job)
+            return true
+        }
+        if method == "RequestDevShell" {
+            if !self.developerAllowed() {
+                Note("dev shell request refused by policy")
+                self.Answer(reply, core.EmptyResponse())
+                return true
+            }
+            var dialog = confirmDialog("USH - Open developer environment", "Open the " +
+                "developer environment (dsh)?\n\nIt unlocks containers (podman/distrobox), " +
+                "builds and an open network. It is NOT a security sandbox: code you run there " +
+                "has a real developer machine on your account.")
+            dialog.Kind = .DeveloperShell
+            dialog.Category = "devshell"
+            dialog.Resource = "developer environment"
+            dialog.Reason = "Open the developer environment (dsh). It unlocks containers, " +
+                "builds and open network, and is NOT a sandbox: code there runs on your real " +
+                "account."
+            const job = self.open("", dialog)
+            self.wait(job, reply, request, ParseOrigin(""), peer, none)
+            self.advance(job)
+            return true
+        }
+        if method == "SyncDevDirs" {
+            self.syncDevDirs(request, reply, peer)
+            return true
+        }
+        false
+    }
+
+    fn requestPermission(&self, request core.BrokerRequest, reply Reply, peer linux.Peer) void {
+        const origin = ParseOrigin(request.Origin)
+        Note("permission request " + request.Category + " " + request.Resource)
+        if origin.Remote {
+            var dialog = permissionDialog(request.Category, request.Resource,
+                RemoteReason(request.Reason, origin, false))
+            if self.Auto.Enabled {
+                var entry = NewAuditEntry(request.Session, request.Category, request.Resource)
+                entry.Decision = "deny"
+                entry.Source = "remote_no_user"
+                entry.Origin = origin.AuditValue()
+                entry.Reason = text.Copy(dialog.Reason)
+                self.audit(entry)
+                var refused = core.EmptyResponse()
+                refused.Decision = "deny"
+                self.Answer(reply, refused)
+                return
+            }
+            const job = self.open("", dialog)
+            self.wait(job, reply, request, origin, peer, core.SuggestScope("", ""))
+            self.advance(job)
+            return
+        }
+        match self.Policy.Check(request.Category, request.Resource) {
+            Some(decision): {
+                var entry = NewAuditEntry(request.Session, request.Category, request.Resource)
+                entry.Decision = text.Copy(decision)
+                entry.Source = "policy_cache"
+                self.audit(entry)
+                self.Answer(reply, decided(decision))
+                return
+            }
+            None: {}
+        }
+        const scope = core.SuggestScope(request.Category, request.Resource)
+        match self.Policy.Check(request.Category, scope.Resource) {
+            Some(decision): {
+                var entry = NewAuditEntry(request.Session, request.Category, request.Resource)
+                entry.Scope = text.Copy(scope.Resource)
+                entry.Decision = text.Copy(decision)
+                entry.Source = "policy_cache"
+                self.audit(entry)
+                self.Answer(reply, decided(decision))
+                return
+            }
+            None: {}
+        }
+        const key = request.Category + "\n" + scope.Resource
+        const running = self.findJob(key)
+        if running != 0 {
+            var follower = request.Copy()
+            follower.Action = "follower"
+            self.wait(running, reply, follower, origin, peer, scope)
+            return
+        }
+        const reason = ScopedReason(request.Reason, request.Resource, scope.Resource, scope.Exact)
+        const job = self.open(key, permissionDialog(request.Category, scope.Resource, reason))
+        self.wait(job, reply, request, origin, peer, scope)
+        self.advance(job)
+    }
+
+    fn appTrusted(self, app String) bool {
+        match self.Policy.Check("app:" + app, "*") {
+            Some(decision): decision == "allow"
+            None: false
+        }
+    }
+
+    fn developerAllowed(self) bool {
+        match core.EvaluateDeveloper(core.SystemPolicyFiles(), self.StorageDir) {
+            Allow: true
+            _: false
+        }
+    }
+
+    fn dirTrusted(self, path String, category String) bool {
+        const wanted = withoutSlash(path)
+        var index = 0
+        while index < self.Policy.Len() {
+            const rule = self.Policy.At(index)
+            index += 1
+            if rule.Category != category || rule.Decision != "allow" continue
+            const folder = withoutSlash(rule.Resource)
+            if wanted == folder || text.StartsWith(wanted, folder + "/") return true
+        }
+        false
+    }
+
+    fn listDevDirs(self, developer bool) String {
+        const dirs = core.TrustedDevDirs(self.Policy, developer)
+        var shown = "["
+        var index = 0
+        while index < dirs.Len() {
+            if index > 0 {
+                shown = shown + ","
+            }
+            shown = shown + texts.JSONText(dirs.At(index))
+            index += 1
+        }
+        shown + "]"
+    }
+
+    fn listPermissions(self) String {
+        var shown = "["
+        var index = 0
+        while index < self.Policy.Len() {
+            const rule = self.Policy.At(index)
+            if index > 0 {
+                shown = shown + ","
+            }
+            shown = shown + "{\"category\":" + texts.JSONText(rule.Category) + ",\"resource\":" +
+                texts.JSONText(rule.Resource) + ",\"decision\":" + texts.JSONText(rule.Decision) +
+                "}"
+            index += 1
+        }
+        shown + "]"
+    }
+
+    fn trustDirAs(&self, path String, category String) Result<void, String> {
+        if path == "" return .Err("empty path")
+        const real = linux.ResolvePath(path) else error {
+            return .Err("resolve trust path: " + linux.Describe(error))
+        }
+        self.Policy.Set(category, real, "allow")
+        match self.save() {
+            Ok: {}
+            Err(reason): {
+                return .Err(reason)
+            }
+        }
+        Note("developer directory trusted: " + real)
+        core.NotifyMountHelpers(core.RuntimeDirectory(), real)
+        .Ok
+    }
+
+    fn openURI(&self, uri String) core.BrokerResponse {
+        match ValidOpenURI(uri) {
+            Ok: {}
+            Err(reason): {
+                return core.FailureResponse(reason)
+            }
+        }
+        const opener = linux.FindProgram("xdg-open")
+        if opener == "" return core.FailureResponse("open " + DialogSafe(uri) + ": no opener")
+        var vector = texts.NewList()
+        vector.Append("xdg-open")
+        vector.Append(text.Copy(uri))
+        var program = linux.NewProgram(opener, core.ArgumentVector(vector))
+        program.Environment = withoutSession()
+        program.NewSession = true
+        const started = linux.Start(program) else error {
+            return core.FailureResponse("open " + DialogSafe(uri) + ": " + linux.Describe(error))
+        }
+        self.Opened.Enqueue($started)
+        var response = core.EmptyResponse()
+        response.Ok = true
+        response
+    }
+
+    fn syncDevDirs(&self, request core.BrokerRequest, reply Reply, peer linux.Peer) void {
+        var from = "devdir-dev"
+        var into = "devdir"
+        var target = "the Linux sandbox (ush)"
+        if request.Enable {
+            from = "devdir"
+            into = "devdir-dev"
+            target = "the developer shell (dsh)"
+        }
+        const missing = self.missingDirs(from, into)
+        if missing.Len() == 0 {
+            var response = core.EmptyResponse()
+            response.Ok = true
+            response.Message = "0"
+            self.Answer(reply, response)
+            return
+        }
+        var lines = texts.NewList()
+        var index = 0
+        while index < missing.Len() {
+            lines.Append(DialogSafe(missing.At(index)))
+            index += 1
+        }
+        const body = "Give " + target + " FULL host access to these directories, already " +
+            "shared with the other environment?\n\n" + texts.Join(lines, "\n")
+        var waiting = request.Copy()
+        waiting.Detail = texts.Join(missing, "\n")
+        waiting.Category = into
+        const job = self.open("", confirmDialog("USH - Share developer directories", body))
+        self.wait(job, reply, waiting, ParseOrigin(""), peer, core.SuggestScope("", ""))
+        self.advance(job)
+    }
+
+    fn missingDirs(self, from String, into String) texts.List {
+        var have = texts.NewList()
+        var index = 0
+        while index < self.Policy.Len() {
+            const rule = self.Policy.At(index)
+            index += 1
+            if rule.Category == into && rule.Decision == "allow" {
+                have.Append(text.Copy(rule.Resource))
+            }
+        }
+        var missing = texts.NewList()
+        index = 0
+        while index < self.Policy.Len() {
+            const rule = self.Policy.At(index)
+            index += 1
+            if rule.Category != from || rule.Decision != "allow" continue
+            if have.Contains(rule.Resource) continue
+            missing.Append(text.Copy(rule.Resource))
+            have.Append(text.Copy(rule.Resource))
+        }
+        missing
+    }
+}
+
+fn permissionDialog(category String, resource String, reason String) Dialog {
+    Dialog {
+        Kind = .Permission
+        Category = text.Copy(category)
+        Resource = text.Copy(resource)
+        Reason = text.Copy(reason)
+        Title = ""
+        Body = ""
+        AllowLabel = ""
+        BlockLabel = ""
+    }
+}
+
+fn confirmDialog(title String, body String) Dialog {
+    Dialog {
+        Kind = .Confirm
+        Category = ""
+        Resource = ""
+        Reason = ""
+        Title = text.Copy(title)
+        Body = text.Copy(body)
+        AllowLabel = ""
+        BlockLabel = ""
+    }
+}
+
+fn decided(decision String) core.BrokerResponse {
+    var response = core.EmptyResponse()
+    response.Decision = text.Copy(decision)
+    response
+}
+
+fn saved(result Result<void, String>) core.BrokerResponse {
+    failed(result)
+}
+
+fn failed(result Result<void, String>) core.BrokerResponse {
+    match result {
+        Ok: core.EmptyResponse()
+        Err(reason): core.FailureResponse(reason)
+    }
+}
+
+fn withoutSession() String {
+    const all = texts.Split(linux.Environment(), 0)
+    var kept = texts.NewList()
+    var index = 0
+    while index < all.Len() {
+        const entry = all.At(index)
+        index += 1
+        if entry == "" || text.StartsWith(entry, "USH_SESSION_ID=") continue
+        kept.Append(text.Copy(entry))
+    }
+    core.ArgumentVector(kept)
+}
+
+fn Note(message String) void {
+    discard io.WriteStderrText("ush-broker: " + message + "\n")
+}
+
+fn withoutSlash(path String) String {
+    var trimmed = text.Copy(path)
+    while text.ByteLen(trimmed) > 1 && text.EndsWith(trimmed, "/") {
+        const shorter = text.Slice(trimmed, 0, text.ByteLen(trimmed) - 1) else {
+            return trimmed
+        }
+        trimmed = shorter
+    }
+    trimmed
+}

@@ -1,0 +1,46 @@
+package ush.core
+
+import linux
+import std.time
+
+// The time now in the system time zone.
+fn NowLocal() linux.LocalTime {
+    const seconds = match i64.From(time.Now().Unix()) {
+        Ok(found): found
+        Err(problem): 0
+    }
+    match linux.LocalTimeOf(seconds) {
+        Ok(found): found
+        Err(problem): linux.LocalTime {
+            Year = 1970
+            Month = 1
+            Day = 1
+            Hour = 0
+            Minute = 0
+            Second = 0
+            Weekday = 4
+            Offset = 0
+        }
+    }
+}
+
+// Writes a day as 2026-12-08.
+fn DayStamp(moment linux.LocalTime) String {
+    PadNumber(moment.Year, 4) + "-" + PadNumber(moment.Month, 2) + "-" +
+        PadNumber(moment.Day, 2)
+}
+
+// Writes a moment in RFC 3339 with its offset.
+fn TimeStamp(moment linux.LocalTime) String {
+    var offset = moment.Offset
+    var sign = "+"
+    if offset < 0 {
+        sign = "-"
+        offset = 0 - offset
+    }
+    const clock = PadNumber(moment.Hour, 2) + ":" + PadNumber(moment.Minute, 2) + ":" +
+        PadNumber(moment.Second, 2)
+    const hours = PadNumber(offset / 3600, 2)
+    const zone = sign + hours + ":" + PadNumber(offset % 3600 / 60, 2)
+    DayStamp(moment) + "T" + clock + zone
+}

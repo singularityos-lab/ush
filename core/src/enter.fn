@@ -1,0 +1,207 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.format
+import std.io
+import std.text
+import texts
+
+struct Entry {
+    Flags u64
+    SubordinateUsers SubordinateRange
+    SubordinateGroups SubordinateRange
+    HostUser u32
+    HostGroup u32
+}
+
+struct Started {
+    Process i32
+    Failure String
+}
+
+fn EntryFlags(config Config, profile Profile, isolatedNetwork bool) u64 {
+    var flags = linux.NewUserNamespace() | linux.NewMountNamespace() | linux.NewIpcNamespace() |
+        linux.NewHostNameNamespace()
+    if config.EnablePidNamespace {
+        flags = flags | linux.NewProcessNamespace()
+    }
+    if isolatedNetwork {
+        flags = flags | linux.NewNetworkNamespace()
+    }
+    if profile.Developer {
+        flags = flags | linux.NewCgroupNamespace()
+    }
+    flags
+}
+
+fn StartEntry(entry Entry, self String, arguments String) Started {
+    const toParent = linux.Pipe() else {
+        return Started { Process = -1 Failure = "cannot open the entry pipe" }
+    }
+    const toChild = linux.Pipe() else {
+        linux.CloseDescriptor(toParent.Reader)
+        linux.CloseDescriptor(toParent.Writer)
+        return Started { Process = -1 Failure = "cannot open the entry pipe" }
+    }
+    discard linux.SetEnvironment(StageVariable(), "enter")
+    discard linux.SetEnvironment("USH_ENTRY_FLAGS", format.U64(entry.Flags))
+    var program = linux.NewProgram(self, arguments)
+    program.Environment = linux.Environment()
+    program.Input = 0
+    program.Output = 1
+    program.Error = 2
+    program.Passed = format.I32(toParent.Writer) + " " + format.I32(toChild.Reader)
+    const started = linux.Start(program)
+    discard linux.SetEnvironment(StageVariable(), "")
+    linux.CloseDescriptor(toParent.Writer)
+    linux.CloseDescriptor(toChild.Reader)
+    const process = match started {
+        Ok(found): found
+        Err(error): {
+            linux.CloseDescriptor(toParent.Reader)
+            linux.CloseDescriptor(toChild.Writer)
+            return Started { Process = -1 Failure = "cannot start ush: " + linux.Describe(error) }
+        }
+    }
+    const ready = linux.ReadSome(toParent.Reader, 1) else {
+        linux.CloseDescriptor(toParent.Reader)
+        linux.CloseDescriptor(toChild.Writer)
+        return Started { Process = process Failure = "the namespaces were not created" }
+    }
+    linux.CloseDescriptor(toParent.Reader)
+    const size = ready.Len() else {
+        return Started { Process = process Failure = "the namespaces were not created" }
+    }
+    if size != 1 {
+        linux.CloseDescriptor(toChild.Writer)
+        return Started { Process = process Failure = "the namespaces were not created" }
+    }
+    const target = u32.From(process) else {
+        return Started { Process = process Failure = "bad process id" }
+    }
+    const mapped = WriteMaps(entry, target)
+    if mapped != "" {
+        linux.CloseDescriptor(toChild.Writer)
+        return Started { Process = process Failure = mapped }
+    }
+    discard linux.WriteAll(toChild.Writer, bytes.FromText("1"))
+    linux.CloseDescriptor(toChild.Writer)
+    Started { Process = process Failure = "" }
+}
+
+fn WriteMaps(entry Entry, process u32) String {
+    if entry.SubordinateUsers.Found && entry.SubordinateGroups.Found {
+        const userMap = IdentityMap(u64.From(entry.HostUser), entry.SubordinateUsers)
+        const users = runMapper("newuidmap", process, userMap)
+        if users != "" return users
+        const groupMap = IdentityMap(u64.From(entry.HostGroup), entry.SubordinateGroups)
+        return runMapper("newgidmap", process, groupMap)
+    }
+    match linux.WriteIdMap(process, "uid_map", SingleMap(u64.From(entry.HostUser))) {
+        Ok: {}
+        Err(error): {
+            return "cannot map the user id: " + linux.Describe(error)
+        }
+    }
+    discard linux.DenySetGroups(process)
+    match linux.WriteIdMap(process, "gid_map", SingleMap(u64.From(entry.HostGroup))) {
+        Ok: ""
+        Err(error): "cannot map the group id: " + linux.Describe(error)
+    }
+}
+
+fn runMapper(tool String, process u32, triples texts.List) String {
+    var arguments = texts.NewList()
+    arguments.Append(text.Copy(tool))
+    arguments.Append(format.U32(process))
+    var index = 0
+    while index < triples.Len() {
+        arguments.Append(text.Copy(triples.At(index)))
+        index += 1
+    }
+    const path = linux.FindProgram(tool)
+    if path == "" return tool + " is not installed"
+    const ran = linux.RunAttached(path, ArgumentVector(arguments)) else error {
+        return tool + ": " + linux.Describe(error)
+    }
+    if ran != 0 return tool + " failed with status " + format.I32(ran)
+    ""
+}
+
+fn RunEntryStage(self String, arguments String) i32 {
+    const flagsText = Variable("USH_ENTRY_FLAGS")
+    const flags = parseFlags(flagsText)
+    discard linux.SetEnvironment("USH_ENTRY_FLAGS", "")
+    discard linux.SetEnvironment(StageVariable(), "")
+    linux.IgnoreSignal(2)
+    linux.IgnoreSignal(3)
+    match linux.Unshare(flags) {
+        Ok: {}
+        Err(error): {
+            Complain("ush: cannot create the namespaces: " + linux.Describe(error) + "\n")
+            return 1
+        }
+    }
+    discard linux.WriteAll(3, bytes.FromText("1"))
+    linux.CloseDescriptor(3)
+    const released = linux.ReadSome(4, 1) else {
+        return 1
+    }
+    linux.CloseDescriptor(4)
+    const size = released.Len() else {
+        return 1
+    }
+    if size != 1 return 1
+    match linux.KeepCapabilities() {
+        Ok: {}
+        Err(error): {
+            Complain("ush: cannot keep capabilities in the guest: " + linux.Describe(error) + "\n")
+            return 1
+        }
+    }
+    discard linux.SetEnvironment(StageVariable(), "init")
+    var program = linux.NewProgram(self, arguments)
+    program.Environment = linux.Environment()
+    program.Input = 0
+    program.Output = 1
+    program.Error = 2
+    const init = linux.Start(program) else error {
+        Complain("ush: cannot start the guest: " + linux.Describe(error) + "\n")
+        return 1
+    }
+    const ended = linux.WaitFor(init) else {
+        return 1
+    }
+    StatusOf(ended)
+}
+
+fn parseFlags(value String) u64 {
+    var result u64 = 0
+    const size = text.ByteLen(value)
+    var index u64 = 0
+    while index < size {
+        const digit = texts.ByteAt(value, index)
+        index += 1
+        if digit < 48 || digit > 57 return 0
+        result = result * 10 + (digit - 48)
+    }
+    result
+}
+
+fn StatusOf(ended linux.Ended) i32 {
+    if ended.Signaled() return 128 + ended.Signal
+    ended.Code
+}
+
+fn StageVariable() String {
+    "USH_STAGE"
+}
+
+fn Stage() String {
+    Variable(StageVariable())
+}
+
+fn Complain(message String) void {
+    discard io.WriteStderrText(message)
+}

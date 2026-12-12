@@ -1,0 +1,130 @@
+package ush.broker
+
+import std.text
+import texts
+
+fn DialogSafe(value String) String {
+    var cleaned = ""
+    const size = text.ByteLen(value)
+    var from u64 = 0
+    var index u64 = 0
+    while index < size {
+        const code = texts.ByteAt(value, index)
+        if code < 32 || code == 127 {
+            cleaned = cleaned + texts.Slice(value, from, index) + " "
+            from = index + 1
+        }
+        index += 1
+    }
+    cleaned = cleaned + texts.Slice(value, from, size)
+    const trimmed = texts.Trim(cleaned)
+    const length = text.ByteLen(trimmed)
+    if length <= 256 return trimmed
+    var cut u64 = 256
+    while cut > 0 && texts.ByteAt(trimmed, cut) >= 128 && texts.ByteAt(trimmed, cut) < 192 {
+        cut -= 1
+    }
+    texts.Slice(trimmed, 0, cut) + "..."
+}
+
+struct Origin {
+    Remote bool
+    Kind String
+    Label String
+
+    fn Banner(self) String {
+        if !self.Remote return ""
+        if self.Kind != "sdb" || self.Label == "" {
+            return "REQUESTED REMOTELY over the debug bridge by an UNIDENTIFIED host."
+        }
+        "REQUESTED REMOTELY over the debug bridge by paired host: " + DialogSafe(self.Label) + "."
+    }
+
+    fn AuditValue(self) String {
+        if !self.Remote return ""
+        if self.Label == "" return text.Copy(self.Kind)
+        self.Kind + ":" + self.Label
+    }
+
+    fn Copy(self) Origin {
+        Origin { Remote = self.Remote Kind = text.Copy(self.Kind) Label = text.Copy(self.Label) }
+    }
+}
+
+fn ParseOrigin(raw String) Origin {
+    const value = texts.Trim(raw)
+    if value == "" || value == "local" {
+        return Origin { Remote = false Kind = "" Label = "" }
+    }
+    if text.StartsWith(value, "sdb:") {
+        return Origin {
+            Remote = true
+            Kind = "sdb"
+            Label = texts.Trim(texts.Slice(value, 4, text.ByteLen(value)))
+        }
+    }
+    Origin { Remote = true Kind = "unknown" Label = "" }
+}
+
+fn RemoteReason(reason String, origin Origin, rememberable bool) String {
+    const banner = origin.Banner()
+    var detail = "Approving grants this one action only. It is not remembered."
+    if rememberable {
+        detail = "Always and this session apply to this computer and this kind of action. " +
+            "Settings, Developer can forget them."
+    }
+    if reason == "" return banner + "\n\n" + detail
+    banner + "\n\n" + reason + "\n\n" + detail
+}
+
+fn ScopedReason(reason String, requested String, scope String, exact bool) String {
+    if scope == requested return text.Copy(reason)
+    var detail = "Requested resource: " + requested + "\nSuggested scope: " + scope
+    if exact {
+        detail = detail + "\nScope is exact because the resource is sensitive or high-risk."
+    }
+    if reason == "" return detail
+    reason + "\n\n" + detail
+}
+
+fn NormalizeDecision(value String) String {
+    const lowered = texts.Lower(texts.Trim(value))
+    const known = texts.Fields("allow allow_session allow_always deny deny_always")
+    if known.Contains(lowered) return lowered
+    "deny"
+}
+
+fn FinalForWaiters(decision String) String {
+    if decision == "allow_always" || decision == "allow_session" return "allow"
+    if decision == "" return "deny"
+    text.Copy(decision)
+}
+
+fn ValidOpenURI(uri String) Result<void, String> {
+    const size = text.ByteLen(uri)
+    const broken = text.Contains(uri, "\0") || text.Contains(uri, "\r") ||
+        text.Contains(uri, "\n")
+    if size > 8192 || broken {
+        return .Err("invalid uri")
+    }
+    const scheme = texts.Cut(uri, ":")
+    if !scheme.Found return .Err("invalid uri: no scheme")
+    const kind = texts.Lower(scheme.Before)
+    if kind == "mailto" return .Ok
+    if kind != "http" && kind != "https" {
+        return .Err("scheme \"" + scheme.Before + "\" is not opened from a session")
+    }
+    if !text.StartsWith(scheme.After, "//") return .Err("invalid uri: no host")
+    const rest = texts.Slice(scheme.After, 2, text.ByteLen(scheme.After))
+    var host = text.Copy(rest)
+    const slash = texts.Cut(host, "/")
+    if slash.Found {
+        host = text.Copy(slash.Before)
+    }
+    const credentials = texts.Cut(host, "@")
+    if credentials.Found {
+        host = text.Copy(credentials.After)
+    }
+    if host == "" || text.StartsWith(host, ":") return .Err("invalid uri: no host")
+    .Ok
+}

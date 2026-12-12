@@ -1,0 +1,85 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.json
+import texts
+
+// What singd answers to a control request. Output is already laid out for a
+// terminal, so it is printed as it is.
+struct GuardReply {
+    Ok bool
+    Output String
+    Error String
+}
+
+fn GuardControlSocket() String {
+    const configured = Variable("USH_GUARD_CTL_SOCK")
+    if configured != "" return configured
+    RuntimeDirectory() + "/singd-control.sock"
+}
+
+fn GuardAvailable() bool {
+    const connected = linux.ConnectLocal(GuardControlSocket(), 300) else {
+        return false
+    }
+    linux.CloseDescriptor(connected)
+    true
+}
+
+fn GuardRequestLine(command String, arguments texts.List) String {
+    var line = jsonField("{", "cmd", command)
+    if arguments.Len() == 0 return line + "}\n"
+    line = jsonJoin(line, "args") + "["
+    var index = 0
+    while index < arguments.Len() {
+        if index > 0 {
+            line = line + ","
+        }
+        line = line + texts.JSONText(arguments.At(index))
+        index += 1
+    }
+    line + "]}\n"
+}
+
+fn ParseGuardReply(line String) Option<GuardReply> {
+    const parsed = json.Parse(texts.Trim(line)) else {
+        return .None
+    }
+    var object = match parsed {
+        Object(found): found
+        _: {
+            return .None
+        }
+    }
+    var reply = GuardReply { Ok = false Output = "" Error = "" }
+    JSONFlag(&object, "ok", &reply.Ok)
+    JSONText(&object, "output", &reply.Output)
+    JSONText(&object, "error", &reply.Error)
+    .Some(reply)
+}
+
+// Sends one request to singd. None means singd is not running.
+fn CallGuard(command String, arguments texts.List) Option<Result<GuardReply, String>> {
+    const socket = GuardControlSocket()
+    const connection = linux.ConnectLocal(socket, 500) else {
+        return .None
+    }
+    const line = GuardRequestLine(command, arguments)
+    match linux.WriteAll(connection, bytes.FromText(line)) {
+        Ok: {}
+        Err(error): {
+            linux.CloseDescriptor(connection)
+            return .Some(.Err(linux.Describe(error)))
+        }
+    }
+    const answer = ReadBrokerLine(connection, 30000)
+    linux.CloseDescriptor(connection)
+    match answer {
+        Ok(found): match ParseGuardReply(found) {
+            Some(reply): .Some(.Ok(reply))
+            None: .Some(.Err("unreadable reply from singd"))
+        }
+        Err(reason): .Some(.Err(reason))
+    }
+}

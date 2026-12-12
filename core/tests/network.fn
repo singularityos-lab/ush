@@ -1,0 +1,28 @@
+package ush.core
+
+test "the developer shell and an allowed local network share the host network" {
+    const developer = PlanNetwork(true, "pasta", true, false, "/usr/bin/pasta")
+    expect(!developer.Isolated && !developer.Lan)
+    const lan = PlanNetwork(true, "pasta", false, true, "/usr/bin/pasta")
+    expect(!lan.Isolated && lan.Lan)
+}
+
+test "pasta isolates the guest only when it is installed" {
+    const bridged = PlanNetwork(true, "pasta", false, false, "/usr/bin/pasta")
+    expect(bridged.Isolated && !bridged.Builtin)
+    const missing = PlanNetwork(true, "pasta", false, false, "")
+    expect(!missing.Isolated)
+    const disabled = PlanNetwork(false, "pasta", false, false, "/usr/bin/pasta")
+    expect(!disabled.Isolated)
+}
+
+test "the built-in backend isolates without pasta" {
+    const builtin = PlanNetwork(true, "builtin", false, false, "")
+    expect(builtin.Isolated && builtin.Builtin)
+}
+
+test "pasta is pointed at the child and forwards its ports" {
+    const arguments = PastaArguments(4242)
+    expect(arguments.At(0) == "pasta" && arguments.At(arguments.Len() - 1) == "4242")
+    expect(arguments.Contains("--config-net") && arguments.Contains("--ipv4-only"))
+}

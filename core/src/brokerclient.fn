@@ -1,0 +1,137 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.text
+import texts
+
+fn DialMilliseconds() u64 {
+    12000
+}
+
+fn PermissionMilliseconds() i64 {
+    300000
+}
+
+fn BrokerAvailable() bool {
+    const connected = linux.ConnectLocal(BrokerSocketPath(), 500) else {
+        return false
+    }
+    linux.CloseDescriptor(connected)
+    true
+}
+
+// Makes sure the broker is running and reports whether it answers. The
+// systemd user unit is preferred where a user manager exists; otherwise the
+// broker is started directly in a session of its own, from PATH or next to
+// this executable. The broker binds its socket shortly after starting, so the
+// socket is polled for two seconds.
+fn EnsureBroker() bool {
+    if BrokerAvailable() return true
+    if !startBrokerUnit() || !BrokerAvailable() {
+        startBrokerDirect()
+    }
+    var tries = 0
+    while tries < 20 && !BrokerAvailable() {
+        linux.Pause(100)
+        tries += 1
+    }
+    BrokerAvailable()
+}
+
+fn startBrokerUnit() bool {
+    const systemctl = linux.FindProgram("systemctl")
+    if systemctl == "" return false
+    var program = linux.NewProgram(
+        systemctl,
+        ArgumentVector(texts.Fields("systemctl --user start ush-broker"))
+    )
+    program.Environment = linux.Environment()
+    const started = linux.Start(program) else {
+        return false
+    }
+    const ended = linux.WaitFor(started) else {
+        return false
+    }
+    ended.Code == 0 && ended.Signal == 0
+}
+
+fn startBrokerDirect() void {
+    var path = linux.FindProgram("ush-broker")
+    if path == "" {
+        path = ExecDir() + "/ush-broker"
+    }
+    var vector = texts.NewList()
+    vector.Append("ush-broker")
+    var program = linux.NewProgram(path, ArgumentVector(vector))
+    program.Environment = linux.Environment()
+    program.NewSession = true
+    discard linux.Start(program)
+}
+
+fn CallBroker(request BrokerRequest, milliseconds i64) Result<BrokerResponse, String> {
+    const socket = BrokerSocketPath()
+    const connection = linux.ConnectLocal(socket, DialMilliseconds()) else error {
+        return .Err("broker: dial " + socket + ": " + linux.Describe(error))
+    }
+    match linux.WriteAll(connection, bytes.FromText(RequestLine(request))) {
+        Ok: {}
+        Err(error): {
+            linux.CloseDescriptor(connection)
+            return .Err("broker: " + linux.Describe(error))
+        }
+    }
+    const line = ReadBrokerLine(connection, milliseconds)
+    linux.CloseDescriptor(connection)
+    match line {
+        Ok(found): match ParseResponseLine(found) {
+            Some(response): .Ok(response)
+            None: .Err("broker: unreadable reply")
+        }
+        Err(reason): .Err(reason)
+    }
+}
+
+fn ReadBrokerLine(descriptor i32, milliseconds i64) Result<String, String> {
+    const poller = linux.NewPoller() else error {
+        return .Err("broker: " + linux.Describe(error))
+    }
+    match poller.Watch(descriptor, 1) {
+        Ok: {}
+        Err(error): {
+            return .Err("broker: " + linux.Describe(error))
+        }
+    }
+    const started = linux.MonotonicMicroseconds()
+    var collected = ""
+    while true {
+        const spent = i64.From((linux.MonotonicMicroseconds() - started) / 1000) else {
+            return .Err("broker: timed out")
+        }
+        if spent >= milliseconds return .Err("broker: timed out waiting for a reply")
+        const ready = poller.Wait(milliseconds - spent) else error {
+            return .Err("broker: " + linux.Describe(error))
+        }
+        if ready.TimedOut return .Err("broker: timed out waiting for a reply")
+        const chunk = linux.ReadSome(descriptor, 65536) else error {
+            return .Err("broker: " + linux.Describe(error))
+        }
+        const piece = chunk.Text() else {
+            return .Err("broker: reply is not text")
+        }
+        if text.ByteLen(piece) == 0 {
+            if collected == "" return .Err("broker: connection closed")
+            return .Ok(collected)
+        }
+        collected = collected + piece
+        const split = texts.Cut(collected, "\n")
+        if split.Found return .Ok(text.Copy(split.Before))
+        if text.ByteLen(collected) > 65536 return .Err("broker: reply too long")
+    }
+    .Err("broker: connection closed")
+}
+
+fn BrokerError(response BrokerResponse) Result<void, String> {
+    if response.Error != "" return .Err("broker: " + response.Error)
+    .Ok
+}

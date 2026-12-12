@@ -1,0 +1,74 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.fs
+import texts
+
+enum DeveloperDecision {
+    Allow
+    Forbidden
+    NotEnabled
+}
+
+struct PolicyFiles {
+    Image String
+    Managed String
+}
+
+fn SystemPolicyFiles() PolicyFiles {
+    PolicyFiles { Image = "/usr/lib/ush/dsh-policy" Managed = "/etc/ush/dsh-policy" }
+}
+
+fn readDeveloperPolicy(path String) String {
+    const content = fs.ReadTextSync(path, 4096) else {
+        return ""
+    }
+    const value = texts.Trim(content)
+    if value == "forbidden" || value == "optin" || value == "enabled" return value
+    ""
+}
+
+fn DeveloperPolicy(files PolicyFiles) String {
+    var chosen = "optin"
+    const image = readDeveloperPolicy(files.Image)
+    if image != "" {
+        chosen = image
+    }
+    const managed = readDeveloperPolicy(files.Managed)
+    if managed != "" {
+        chosen = managed
+    }
+    chosen
+}
+
+fn optInMarker(storageDir String) String {
+    storageDir + "/dsh-opt-in"
+}
+
+fn EvaluateDeveloper(files PolicyFiles, storageDir String) DeveloperDecision {
+    const chosen = DeveloperPolicy(files)
+    if chosen == "forbidden" return .Forbidden
+    if chosen == "enabled" return .Allow
+    if Exists(optInMarker(storageDir)) return .Allow
+    .NotEnabled
+}
+
+fn SetDeveloperEnabled(files PolicyFiles, storageDir String, on bool) Result<void, String> {
+    if DeveloperPolicy(files) == "forbidden" {
+        return .Err("developer shell is disabled by device policy")
+    }
+    const marker = optInMarker(storageDir)
+    if !on {
+        discard linux.RemovePath(marker)
+        return .Ok
+    }
+    if !MakeTree(storageDir, 448) return .Err("cannot create " + storageDir)
+    match linux.WriteWhole(marker, bytes.FromText("1\n")) {
+        Ok: {
+            discard linux.ChangeMode(marker, 384)
+            .Ok
+        }
+        Err(error): .Err("cannot write " + marker + ": " + linux.Describe(error))
+    }
+}

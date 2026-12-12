@@ -1,0 +1,218 @@
+package ush.core
+
+import std.text
+import texts
+
+struct Scope {
+    Category String
+    Resource String
+    Risk String
+    Exact bool
+
+    fn Copy(self) Scope {
+        Scope {
+            Category = text.Copy(self.Category)
+            Resource = text.Copy(self.Resource)
+            Risk = text.Copy(self.Risk)
+            Exact = self.Exact
+        }
+    }
+}
+
+fn SuggestScope(category String, resource String) Scope {
+    if category == "filesystem" return filesystemScope(category, resource)
+    if category == "network" return networkScope(category, resource)
+    exactScope(category, resource, "medium")
+}
+
+fn exactScope(category String, resource String, risk String) Scope {
+    Scope {
+        Category = text.Copy(category)
+        Resource = text.Copy(resource)
+        Risk = text.Copy(risk)
+        Exact = true
+    }
+}
+
+fn filesystemScope(category String, resource String) Scope {
+    const split = splitOperation(resource)
+    const operation = split.At(0)
+    const raw = split.At(1)
+    if text.StartsWith(raw, "mount:") return exactScope(category, resource, "high")
+    const clean = texts.CleanPath(raw)
+    if clean == "." || clean == "/" {
+        return exactScope(category, joinOperation(operation, clean), "high")
+    }
+    const risky = SensitivePath(clean) || DangerousBoundary(clean) || operation == "write" ||
+        operation == "delete" || operation == "execute"
+    if risky return exactScope(category, joinOperation(operation, clean), "high")
+    const parent = texts.CleanPath(clean + "/..")
+    if parent == "." || DangerousBoundary(parent) {
+        return exactScope(category, joinOperation(operation, clean), "high")
+    }
+    Scope {
+        Category = text.Copy(category)
+        Resource = joinOperation(operation, withSlash(parent))
+        Risk = "medium"
+        Exact = false
+    }
+}
+
+fn networkScope(category String, resource String) Scope {
+    if resource == "raw-socket" || resource == "outbound" {
+        return exactScope(category, resource, "high")
+    }
+    const address = parseAddress(resource)
+    if address.At(0) != "" && address.At(1) != "" {
+        return Scope {
+            Category = text.Copy(category)
+            Resource = address.At(0) + "://" + authority(address)
+            Risk = "medium"
+            Exact = false
+        }
+    }
+    const pair = splitHostPort(resource)
+    if pair.Len() == 2 {
+        return Scope {
+            Category = text.Copy(category)
+            Resource = "tcp://" + joinHostPort(texts.Lower(pair.At(0)), pair.At(1))
+            Risk = "medium"
+            Exact = false
+        }
+    }
+    exactScope(category, resource, "medium")
+}
+
+fn ResourceMatchesScope(category String, scope String, requested String) bool {
+    if scope == requested return true
+    if category == "filesystem" return filesystemMatches(scope, requested)
+    if category == "network" return networkMatches(scope, requested)
+    false
+}
+
+fn filesystemMatches(scope String, requested String) bool {
+    const left = splitOperation(scope)
+    const right = splitOperation(requested)
+    if left.At(0) != right.At(0) return false
+    const scopePath = texts.CleanPath(left.At(1))
+    const requestPath = texts.CleanPath(right.At(1))
+    if scopePath == requestPath return true
+    if DangerousBoundary(scopePath) || SensitivePath(scopePath) return false
+    text.StartsWith(requestPath, withSlash(scopePath))
+}
+
+fn networkMatches(scope String, requested String) bool {
+    if text.EndsWith(scope, ":*") {
+        return text.StartsWith(requested, texts.Slice(scope, 0, text.ByteLen(scope) - 1))
+    }
+    const left = parseAddress(scope)
+    const right = parseAddress(requested)
+    if left.At(0) != "" && right.At(0) != "" && left.At(0) == right.At(0) {
+        if authority(left) == authority(right) return true
+    }
+    scope == requested
+}
+
+fn parseAddress(value String) texts.List {
+    var parts = texts.NewList()
+    const halves = texts.Cut(value, "://")
+    if !halves.Found || halves.Before == "" {
+        parts.Append("")
+        parts.Append("")
+        parts.Append("")
+        return parts
+    }
+    var rest = text.Copy(halves.After)
+    const path = texts.Cut(rest, "/")
+    if path.Found {
+        rest = text.Copy(path.Before)
+    }
+    const credentials = texts.Cut(rest, "@")
+    if credentials.Found {
+        rest = text.Copy(credentials.After)
+    }
+    parts.Append(texts.Lower(halves.Before))
+    const pair = splitHostPort(rest)
+    if pair.Len() == 2 {
+        parts.Append(texts.Lower(pair.At(0)))
+        parts.Append(text.Copy(pair.At(1)))
+        return parts
+    }
+    parts.Append(texts.Lower(texts.Replace(texts.Replace(rest, "[", ""), "]", "")))
+    parts.Append("")
+    parts
+}
+
+fn authority(address texts.List) String {
+    if address.At(2) == "" return text.Copy(address.At(1))
+    joinHostPort(address.At(1), address.At(2))
+}
+
+fn splitHostPort(value String) texts.List {
+    var parts = texts.NewList()
+    if text.StartsWith(value, "[") {
+        const closing = texts.Cut(value, "]:")
+        if !closing.Found return parts
+        parts.Append(texts.Slice(closing.Before, 1, text.ByteLen(closing.Before)))
+        parts.Append(text.Copy(closing.After))
+        return parts
+    }
+    const pieces = texts.Split(value, 58)
+    if pieces.Len() != 2 || pieces.At(1) == "" return parts
+    parts.Append(text.Copy(pieces.At(0)))
+    parts.Append(text.Copy(pieces.At(1)))
+    parts
+}
+
+fn joinHostPort(host String, port String) String {
+    if text.Contains(host, ":") return "[" + host + "]:" + port
+    host + ":" + port
+}
+
+fn splitOperation(resource String) texts.List {
+    var parts = texts.NewList()
+    const operations = texts.Fields("read write delete execute")
+    var index = 0
+    while index < operations.Len() {
+        const operation = operations.At(index)
+        index += 1
+        if text.StartsWith(resource, operation + ":") {
+            parts.Append(text.Copy(operation))
+            parts.Append(texts.Slice(resource, text.ByteLen(operation) + 1, text.ByteLen(resource)))
+            return parts
+        }
+    }
+    parts.Append("")
+    parts.Append(text.Copy(resource))
+    parts
+}
+
+fn joinOperation(operation String, resource String) String {
+    if operation == "" return text.Copy(resource)
+    operation + ":" + resource
+}
+
+fn withSlash(path String) String {
+    if text.EndsWith(path, "/") return text.Copy(path)
+    path + "/"
+}
+
+fn DangerousBoundary(path String) bool {
+    const boundaries = texts.Fields("/ /home /root /etc /usr /var /tmp /proc /sys /dev /run")
+    boundaries.Contains(texts.CleanPath(path))
+}
+
+fn SensitivePath(path String) bool {
+    const parts = texts.Split(texts.CleanPath(path), 47)
+    const named = texts.Fields(".ssh .gnupg .aws .kube .docker id_rsa id_ed25519")
+    var index = 0
+    while index < parts.Len() {
+        const part = parts.At(index)
+        index += 1
+        if named.Contains(part) return true
+        if part == ".env" || text.StartsWith(part, ".env.") return true
+        const lower = texts.Lower(part)
+        if text.Contains(lower, "secret") || text.Contains(lower, "token") return true
+    }
+    false
+}

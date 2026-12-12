@@ -1,0 +1,655 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.fs
+import std.text
+import texts
+
+fn pkgRootOf(guest GuestFs) String {
+    guest.LayerDir + "/persistent/pkgroot"
+}
+
+fn guestPkgLayer(guest GuestFs) String {
+    const source = pkgRootOf(guest)
+    if !MakeTree(source + "/usr", 493) {
+        LogDebug("fs: pkgroot pre-create failed", Fields("src\0" + source))
+        return ""
+    }
+    const target = guest.at(source)
+    if !MakeTree(target, 493) return "pkgroot mkdir: cannot create " + target
+    const bound = mountFailure(Bind(source, target, false))
+    if bound != "" return "bind pkgroot: " + bound
+    LogInfo("fs: pkg layer exposed to guest", Fields("pkgroot\0" + source))
+    ""
+}
+
+fn guestUsr(guest GuestFs) bool {
+    const inside = guest.at(pkgRootOf(guest))
+    var pkgroot = ""
+    if IsDirectory(inside + "/usr") {
+        pkgroot = text.Copy(inside)
+    }
+    if pkgroot == "" && IsDirectory(pkgRootOf(guest) + "/usr") {
+        pkgroot = pkgRootOf(guest)
+    }
+    if pkgroot == "" {
+        LogInfo(
+            "fs: /usr overlay skipped (pkgroot/usr not present)",
+            Fields("layerDir\0" + guest.LayerDir + "\0guestRoot\0" + guest.Root)
+        )
+        return false
+    }
+    const pkgUsr = pkgroot + "/usr"
+    MirrorFolderLinks("/usr", pkgUsr, "/usr")
+    MirrorFolderLinks("/", pkgroot, "/usr")
+    RemoveLoaders(pkgroot)
+    seedUsrSkeleton(pkgUsr)
+    seedPerlBase(guest, pkgUsr)
+    seedDebconfBase(guest, pkgUsr)
+    seedShadowTools(guest, pkgUsr)
+    seedBash(guest, pkgUsr)
+    seedShell(guest, pkgUsr)
+    unshadowImageBinaries(pkgroot, pkgUsr)
+    const entries = Names("/usr")
+    var overlaid = 0
+    var index = 0
+    while index < entries.Len() {
+        const name = entries.At(index)
+        index += 1
+        const path = "/usr/" + name
+        if IsLink(path) || !IsDirectory(path) continue
+        if overlayUsrSubdir(guest, pkgroot, pkgUsr, name) {
+            overlaid += 1
+        }
+    }
+    LogInfo(
+        "fs: /usr per-subdir dedicated overlays mounted",
+        Fields("pkgroot\0" + pkgroot)
+    )
+    overlaid > 0
+}
+
+fn overlayUsrSubdir(
+    guest GuestFs,
+    pkgroot String,
+    pkgUsr String,
+    name String
+) bool {
+    const upper = pkgUsr + "/" + name
+    if !MakeTree(upper, 493) return false
+    const work = pkgroot + "/.usr" + name + "-fuse-work"
+    FuseOverlay("/usr/" + name, upper, work, guest.at("/usr/" + name))
+}
+
+// Merges upper over lower at target with fuse-overlayfs, which works
+// unprivileged where the kernel overlay refuses an overlay-root host.
+fn FuseOverlay(
+    lower String,
+    upper String,
+    work String,
+    target String
+) bool {
+    var program = linux.FindProgram("fuse-overlayfs")
+    if program == "" && Exists("/usr/bin/fuse-overlayfs") {
+        program = "/usr/bin/fuse-overlayfs"
+    }
+    if program == "" {
+        LogWarn("fs: fuse-overlayfs not found", Fields("mount\0" + target))
+        return false
+    }
+    if !MakeTree(work, 493) {
+        LogWarn("fs: fuse-overlayfs workdir failed", Fields("work\0" + work))
+        return false
+    }
+    var vector = texts.NewList()
+    vector.Append(text.Copy(program))
+    vector.Append("-o")
+    vector.Append("lowerdir=" + lower + ",upperdir=" + upper + ",workdir=" + work)
+    vector.Append(text.Copy(target))
+    const ran = linux.RunTool(linux.NewTool(program, ArgumentVector(vector))) else error {
+        LogWarn(
+            "fs: fuse-overlayfs failed",
+            Fields("mount\0" + target + "\0err\0" + linux.Describe(error))
+        )
+        return false
+    }
+    if ran.Succeeded() return true
+    LogWarn(
+        "fs: fuse-overlayfs failed",
+        Fields("mount\0" + target + "\0out\0" + texts.Trim(ran.Output))
+    )
+    false
+}
+
+fn toolsRoot(guest GuestFs) String {
+    if guest.ToolsDir == "" return ""
+    if IsDirectory(guest.ToolsDir) return text.Copy(guest.ToolsDir)
+    guest.at(guest.ToolsDir)
+}
+
+// Gives a folder of the package tree the merged-usr folder links of the
+// matching host folder: sbin to bin and lib64 to lib under /usr, bin to
+// usr/bin and the like at the root, so what dpkg installs under a linked
+// folder lands where the overlay of its target shows it. Only relative links
+// that stay inside the folder and lead to a directory under within (the
+// host's /usr) are mirrored. Files already in such a folder move to the
+// target.
+fn MirrorFolderLinks(host String, pkg String, within String) void {
+    const inside = linux.ResolvePath(within) else {
+        return
+    }
+    const names = Names(host)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const source = host + "/" + name
+        const target = mirroredTarget(source, inside) else {
+            continue
+        }
+        const path = pkg + "/" + name
+        if IsLink(path) continue
+        if IsDirectory(path) {
+            const destination = texts.CleanPath(pkg + "/" + target)
+            discard MakeTree(destination, 493)
+            CopyContentsOver(path, destination)
+            discard fs.RemoveTree(path, 16777216, 128)
+        }
+        discard linux.SymbolicLink(target, path)
+    }
+}
+
+fn mirroredTarget(source String, inside String) Result<String, String> {
+    if !IsLink(source) return .Err("not mirrored")
+    const target = linux.ReadLink(source) else {
+        return .Err("not mirrored")
+    }
+    if text.StartsWith(target, "/") return .Err("not mirrored")
+    const clean = texts.CleanPath(target)
+    if clean == "." || clean == ".." || text.StartsWith(clean, "../") return .Err("not mirrored")
+    const resolved = linux.ResolvePath(source) else {
+        return .Err("not mirrored")
+    }
+    if !text.StartsWith(resolved, inside + "/") return .Err("outside the folder")
+    if !IsDirectory(resolved) return .Err("not a folder")
+    .Ok(target)
+}
+
+fn seedUsrSkeleton(pkgUsr String) void {
+    const folders = texts.Fields(
+        "share/debconf lib lib/" + Triplet() + " bin sbin include share " +
+        "share/doc share/man share/locale share/fontconfig " +
+        "share/applications share/icons share/misc share/pkgconfig"
+    )
+    var index = 0
+    while index < folders.Len() {
+        discard MakeTree(pkgUsr + "/" + folders.At(index), 493)
+        index += 1
+    }
+}
+
+fn seedFrom(toolsUsr String, pkgUsr String, relative String) void {
+    const source = toolsUsr + "/" + relative
+    if !Exists(source) return
+    const target = pkgUsr + "/" + relative
+    if IsDirectory(source) && !IsLink(source) {
+        discard MakeTree(target, 493)
+        CopyContentsOver(source, target)
+        return
+    }
+    CopyFileOver(source, target)
+}
+
+fn seedPerlBase(guest GuestFs, pkgUsr String) void {
+    const tools = toolsRoot(guest)
+    if tools == "" return
+    const toolsUsr = tools + "/usr"
+    if !Exists(toolsUsr + "/bin/perl") {
+        LogDebug("fs: perl-base not staged in tools", Fields("toolsUsr\0" + toolsUsr))
+        return
+    }
+    if Exists(pkgUsr + "/bin/perl") return
+    seedPrefixed(toolsUsr, pkgUsr, "bin", "perl")
+    const libraries = Names(toolsUsr + "/lib")
+    var index = 0
+    while index < libraries.Len() {
+        const relative = "lib/" + libraries.At(index) + "/perl-base"
+        index += 1
+        if IsDirectory(toolsUsr + "/" + relative) {
+            seedFrom(toolsUsr, pkgUsr, relative)
+        }
+    }
+    seedPrefixed(toolsUsr, pkgUsr, "share", "perl")
+    LogInfo("fs: seeded perl-base into pkgroot (/usr/bin/perl for debconf)", texts.NewList())
+}
+
+fn seedPrefixed(toolsUsr String, pkgUsr String, folder String, prefix String) void {
+    const names = Names(toolsUsr + "/" + folder)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if text.StartsWith(name, prefix) {
+            seedFrom(toolsUsr, pkgUsr, folder + "/" + name)
+        }
+    }
+}
+
+fn seedDebconfBase(guest GuestFs, pkgUsr String) void {
+    const tools = toolsRoot(guest)
+    if tools == "" return
+    const toolsUsr = tools + "/usr"
+    if !Exists(toolsUsr + "/share/debconf/confmodule") {
+        LogDebug("fs: debconf not staged in tools", Fields("toolsUsr\0" + toolsUsr))
+        return
+    }
+    if Exists(pkgUsr + "/share/debconf/confmodule") return
+    seedFrom(toolsUsr, pkgUsr, "share/debconf")
+    seedFrom(toolsUsr, pkgUsr, "share/perl5/Debconf")
+    const programs = texts.Fields(
+        "debconf debconf-escape debconf-communicate debconf-apt-progress"
+    )
+    var index = 0
+    while index < programs.Len() {
+        seedFrom(toolsUsr, pkgUsr, "bin/" + programs.At(index))
+        index += 1
+    }
+    LogInfo("fs: seeded debconf into pkgroot", texts.NewList())
+}
+
+fn seedShadowTools(guest GuestFs, pkgUsr String) void {
+    const tools = toolsRoot(guest)
+    if tools == "" return
+    const getent = tools + "/usr/bin/getent"
+    if Exists(getent) {
+        if !Exists(pkgUsr + "/bin/getent") {
+            CopyFileOver(getent, pkgUsr + "/bin/getent")
+        }
+    }
+    const stub = pkgUsr + "/sbin/shadowconfig"
+    if !Exists(stub) {
+        discard MakeTree(pkgUsr + "/sbin", 493)
+        discard linux.SymbolicLink(ExecGuestDir() + "/ush", stub)
+    }
+    LogInfo("fs: seeded shadow tools into pkgroot", texts.NewList())
+}
+
+fn seedBash(guest GuestFs, pkgUsr String) void {
+    const tools = toolsRoot(guest)
+    if tools == "" return
+    const source = bashIn(tools)
+    if source == "" return
+    if Exists("/usr/bin/bash") return
+    const target = pkgUsr + "/bin/bash"
+    if Exists(target) return
+    discard MakeTree(pkgUsr + "/bin", 493)
+    match linux.CopyFile(source, target, 493) {
+        Ok: LogInfo("fs: seeded bash into pkgroot", texts.NewList())
+        Err(error): {}
+    }
+}
+
+fn bashIn(tools String) String {
+    if Exists(tools + "/bin/bash") return tools + "/bin/bash"
+    if Exists(tools + "/usr/bin/bash") return tools + "/usr/bin/bash"
+    ""
+}
+
+// Gives the guest Debian's /bin/sh: the staged dash, reached as
+// /usr/bin/sh over the image's own shell, so maintainer scripts run under
+// the shell they were written for.
+fn seedShell(guest GuestFs, pkgUsr String) void {
+    const source = stagedProgram(guest, "dash")
+    if source == "" return
+    const bin = pkgUsr + "/bin"
+    if !MakeTree(bin, 493) return
+    if !Exists(bin + "/dash") && !copied(source, bin + "/dash") return
+    if linkTarget(bin + "/sh") == "dash" return
+    discard linux.RemovePath(bin + "/sh")
+    match linux.SymbolicLink("dash", bin + "/sh") {
+        Ok: LogInfo("fs: seeded dash as the guest /bin/sh", texts.NewList())
+        Err(error): {}
+    }
+}
+
+fn copied(source String, target String) bool {
+    match linux.CopyFile(source, target, 493) {
+        Ok: true
+        Err(error): false
+    }
+}
+
+fn linkTarget(path String) String {
+    const target = linux.ReadLink(path) else {
+        return ""
+    }
+    target
+}
+
+// Finds a program in the tools tree the guest uses, then in the user's,
+// or gives an empty text. The user's tree sits in the host home, which the
+// guest root hides, so the host path is tried as well.
+fn stagedProgram(guest GuestFs, name String) String {
+    var trees = texts.NewList()
+    trees.Append(text.Copy(guest.ToolsDir))
+    trees.Append(text.Copy(guest.UserToolsDir))
+    var index = 0
+    while index < trees.Len() {
+        const tree = trees.At(index)
+        index += 1
+        if tree == "" continue
+        const inGuest = programIn(guest.at(tree), name)
+        if inGuest != "" return inGuest
+        const onHost = programIn(tree, name)
+        if onHost != "" return onHost
+    }
+    ""
+}
+
+fn programIn(tree String, name String) String {
+    if Exists(tree + "/bin/" + name) return tree + "/bin/" + name
+    if Exists(tree + "/usr/bin/" + name) return tree + "/usr/bin/" + name
+    ""
+}
+
+fn unshadowImageBinaries(pkgroot String, pkgUsr String) void {
+    const folders = texts.Fields("bin sbin")
+    var at = 0
+    while at < folders.Len() {
+        const folder = folders.At(at)
+        at += 1
+        if IsLink(pkgUsr + "/" + folder) continue
+        const names = Names(pkgUsr + "/" + folder)
+        var index = 0
+        while index < names.Len() {
+            const name = names.At(index)
+            index += 1
+            if text.StartsWith(name, "perl") || text.StartsWith(name, "debconf") {
+                continue
+            }
+            if name == "sh" continue
+            if !Exists("/usr/" + folder + "/" + name) continue
+            const aside = pkgroot + "/.shadowed/usr/" + folder
+            if !MakeTree(aside, 493) return
+            const moved = linux.Rename(pkgUsr + "/" + folder + "/" + name, aside + "/" + name)
+            match moved {
+                Ok: LogInfo(
+                    "fs: package file shadowed the image, moved aside",
+                    Fields("file\0/usr/" + folder + "/" + name)
+                )
+                Err(error): LogWarn(
+                    "fs: cannot move aside a package file that shadows the image",
+                    Fields("file\0/usr/" + folder + "/" + name)
+                )
+            }
+        }
+    }
+}
+
+fn guestBash(guest GuestFs, usrOverlaid bool) void {
+    const tools = toolsRoot(guest)
+    if tools == "" return
+    if usrOverlaid {
+        LogInfo("fs: /bin bash overlay skipped (bash seeded into pkgroot)", texts.NewList())
+        return
+    }
+    if Exists("/usr/bin/bash") return
+    const source = bashIn(tools)
+    if source == "" return
+    const upper = guest.LayerDir + "/.bin-overlay-upper"
+    const work = guest.LayerDir + "/.bin-overlay-work"
+    if !MakeTree(upper, 493) || !MakeTree(work, 493) return
+    CopyFileOver(source, upper + "/bash")
+    const target = guest.at("/bin")
+    const options = "lowerdir=/bin,upperdir=" + upper + ",workdir=" + work
+    if mountFailure(linux.Mount("overlay", target, "overlay", 0, options + ",userxattr")) == "" {
+        return
+    }
+    if mountFailure(linux.Mount("overlay", target, "overlay", 0, options)) == "" return
+    if FuseOverlay("/bin", upper, guest.LayerDir + "/.bin-fuse-work", target) return
+    LogWarn("fs: /bin bash overlay failed (bash scripts may not run)", texts.NewList())
+}
+
+// Where the guest finds the real apt and dpkg, the preload shim and the
+// helpers they run.
+fn ExecGuestDir() String {
+    "/run/ush/exec"
+}
+
+// The programs the guest may not run directly: the package manager runs
+// them for it.
+fn BlockedPackageTools() texts.List {
+    texts.Fields("apt apt-get apt-cache apt-mark dpkg dpkg-reconfigure")
+}
+
+fn stagedTools() texts.List {
+    var staged = BlockedPackageTools()
+    const helpers = texts.Fields(
+        "dpkg-deb dpkg-split dpkg-query dpkg-trigger dpkg-divert " +
+        "dpkg-statoverride dpkg-realpath update-alternatives " +
+        "dpkg-maintscript-helper tar gpgv apt-key"
+    )
+    var index = 0
+    while index < helpers.Len() {
+        staged.Append(text.Copy(helpers.At(index)))
+        index += 1
+    }
+    staged
+}
+
+fn guestExec(guest GuestFs) String {
+    const host = guest.LayerDir + "/ush-exec"
+    const made = MakeTree(host, 493)
+    if !made {
+        LogWarn("fs: unable to create ush-exec dir", Fields("path\0" + host))
+    }
+    if made {
+        stageExec(guest, host)
+    }
+    const shim = InstallPreloadShim(host + "/ush-chown-shim.so")
+    if shim != "" return "install preload shim: " + shim
+    const inside = guest.at(ExecGuestDir())
+    if !MakeTree(inside, 493) {
+        LogWarn("fs: unable to create ush-exec guest dir", texts.NewList())
+        return ""
+    }
+    const bound = mountFailure(Bind(host, inside, true))
+    if bound != "" {
+        LogWarn("fs: bind ush-exec failed", Fields("dst\0" + inside + "\0err\0" + bound))
+    }
+    ""
+}
+
+fn stageExec(guest GuestFs, host String) void {
+    var search = texts.NewList()
+    if guest.ToolsDir != "" {
+        search.Append(guest.ToolsDir + "/usr/bin")
+        search.Append(guest.ToolsDir + "/bin")
+    }
+    search.Append("/usr/local/bin")
+    search.Append("/usr/bin")
+    search.Append("/bin")
+    const staged = stagedTools()
+    var index = 0
+    while index < staged.Len() {
+        const name = staged.At(index)
+        index += 1
+        const found = firstIn(search, name)
+        if found == "" continue
+        match copyRegular(found, host + "/" + name, 493) {
+            Ok: {}
+            Err(error): LogWarn("fs: unable to copy binary", Fields("bin\0" + name))
+        }
+    }
+    stageSelf(host)
+    if guest.ToolsDir == "" return
+    stageToolsTree(guest, host)
+}
+
+fn firstIn(search texts.List, name String) String {
+    var index = 0
+    while index < search.Len() {
+        const path = search.At(index) + "/" + name
+        index += 1
+        if Exists(path) return path
+    }
+    ""
+}
+
+fn stageSelf(host String) void {
+    const self = linux.ReadLink("/proc/self/exe") else {
+        return
+    }
+    discard copyRegular(self, host + "/ush", 493)
+    discard linux.RemovePath(host + "/ldconfig")
+    discard linux.SymbolicLink("ush", host + "/ldconfig")
+}
+
+fn stageToolsTree(guest GuestFs, host String) void {
+    const tools = text.Copy(guest.ToolsDir)
+    const libraries = host + "/lib"
+    discard MakeTree(libraries, 493)
+    const folders = texts.Fields(
+        "usr/lib usr/lib/" + Triplet() + " lib lib/" + Triplet()
+    )
+    var index = 0
+    while index < folders.Len() {
+        const source = tools + "/" + folders.At(index)
+        index += 1
+        if IsDirectory(source) {
+            CopyContentsOver(source, libraries)
+        }
+    }
+    const tables = tools + "/usr/share/dpkg"
+    if IsDirectory(tables) {
+        discard MakeTree(host + "/share/dpkg", 493)
+        CopyContentsOver(tables, host + "/share/dpkg")
+        const inside = guest.at("/usr/share/dpkg")
+        if MakeTree(inside, 493) {
+            CopyContentsOver(tables, inside)
+        }
+        if !IsDirectory(inside) {
+            LogWarn("fs: unable to stage dpkg data at guest /usr/share/dpkg", texts.NewList())
+        }
+    }
+    const drivers = tools + "/usr/lib/apt/methods"
+    if IsDirectory(drivers) {
+        discard MakeTree(host + "/apt-methods", 493)
+        CopyContentsOver(drivers, host + "/apt-methods")
+    }
+    const keyring = tools + "/usr/share/keyrings/debian-archive-keyring.gpg"
+    if !Exists(keyring) {
+        LogWarn("fs: debian archive keyring not found in tools", texts.NewList())
+        return
+    }
+    discard MakeTree(host + "/keyrings", 493)
+    match copyRegular(keyring, host + "/keyrings/debian-archive-keyring.gpg", 420) {
+        Ok: {}
+        Err(error): LogWarn("fs: unable to stage debian archive keyring", texts.NewList())
+    }
+}
+
+// Builds the preload shim with the C compiler when there is one, and
+// otherwise copies the one the image or the install ships.
+fn InstallPreloadShim(target String) String {
+    if compilePreloadShim(target) return ""
+    LogInfo("fs: shim not compiled (no cc yet), using prebuilt fallback", texts.NewList())
+    const candidates = preloadShimFallbacks()
+    var index = 0
+    while index < candidates.Len() {
+        const source = candidates.At(index)
+        index += 1
+        if !Exists(source) continue
+        match copyRegular(source, target, 493) {
+            Ok: {
+                return ""
+            }
+            Err(error): {
+                return "copy prebuilt shim from " + source + ": " + linux.Describe(error)
+            }
+        }
+    }
+    "no C compiler available and no prebuilt shim found"
+}
+
+fn compilePreloadShim(target String) bool {
+    const compiler = linux.FindProgram("cc")
+    if compiler == "" return false
+    const source = DirName(target) + "/.ush-chown-shim.c"
+    match linux.WriteWhole(source, bytes.FromText(ShimSource())) {
+        Ok: {}
+        Err(error): {
+            return false
+        }
+    }
+    var vector = texts.NewList()
+    vector.Append(text.Copy(compiler))
+    vector.Append("-shared")
+    vector.Append("-fPIC")
+    vector.Append("-o")
+    vector.Append(text.Copy(target))
+    vector.Append(text.Copy(source))
+    const ran = linux.RunTool(linux.NewTool(compiler, ArgumentVector(vector)))
+    discard linux.RemovePath(source)
+    match ran {
+        Ok(end): end.Succeeded()
+        Err(error): false
+    }
+}
+
+fn preloadShimFallbacks() texts.List {
+    var candidates = texts.NewList()
+    candidates.Append("preload/ush-chown-shim.so")
+    candidates.Append("/usr/lib/ush/ush-chown-shim.so")
+    candidates.Append("/usr/local/lib/ush/ush-chown-shim.so")
+    match linux.ReadLink("/proc/self/exe") {
+        Ok(self): {
+            const folder = DirName(self)
+            candidates.Append(folder + "/preload/ush-chown-shim.so")
+            candidates.Append(folder + "/../lib/ush/ush-chown-shim.so")
+        }
+        Err(error): {}
+    }
+    candidates
+}
+
+fn copyRegular(from String, to String, mode u32) Result<void, linux.Error> {
+    discard linux.RemovePath(to)
+    linux.CopyFile(from, to, mode)
+}
+
+// Copies a file or a link over whatever is at the target, making its
+// folder first.
+fn CopyFileOver(from String, to String) void {
+    discard MakeTree(DirName(to), 493)
+    if IsLink(from) {
+        const target = linux.ReadLink(from) else {
+            return
+        }
+        discard linux.RemovePath(to)
+        discard linux.SymbolicLink(target, to)
+        return
+    }
+    if kindOf(from) != 32768 return
+    discard copyRegular(from, to, modeOf(from))
+}
+
+// Copies what a folder holds into another, replacing files already
+// there and keeping links as links.
+fn CopyContentsOver(from String, to String) void {
+    const names = Names(from)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        const source = from + "/" + name
+        const target = to + "/" + name
+        if IsDirectory(source) && !IsLink(source) {
+            discard MakeTree(target, modeOf(source))
+            CopyContentsOver(source, target)
+            continue
+        }
+        CopyFileOver(source, target)
+    }
+}

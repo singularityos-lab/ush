@@ -1,0 +1,222 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.format
+import std.text
+import texts
+
+fn testSettings(home String, shares texts.List) SupervisorSettings {
+    SupervisorSettings {
+        Developer = false
+        Isolated = false
+        Simple = true
+        Home = text.Copy(home)
+        Session = "test"
+        Shell = -1
+        Shares = copyList(shares)
+        Trusted = texts.NewList()
+    }
+}
+
+fn addressBytes(numbers String) own bytes.Bytes {
+    var builder = match bytes.NewBuilder(128) {
+        Ok(made): made
+        Err(error): panic("no builder")
+    }
+    const values = texts.Fields(numbers)
+    var index = 0
+    while index < values.Len() {
+        discard builder.WriteByte(parseWide(values.At(index)))
+        index += 1
+    }
+    const finished = builder.Finish() else {
+        panic("no bytes")
+    }
+    finished
+}
+
+fn destinationText(numbers String) String {
+    match ParseDestination(addressBytes(numbers)) {
+        Some(found): {
+            found.Address + " " + format.U32(found.Port) + " " + format.Bool(found.Loopback)
+        }
+        None: "none"
+    }
+}
+
+test "connect destinations read like the ones the broker already knows" {
+    expect(destinationText("2 0 0 80 93 184 216 34 0 0 0 0 0 0 0 0") == "93.184.216.34 80 false")
+    expect(destinationText("2 0 0 22 127 0 0 1 0 0 0 0 0 0 0 0") == "127.0.0.1 22 true")
+    const documentation = "10 0 1 187 0 0 0 0 32 1 13 184 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0"
+    expect(destinationText(documentation) == "2001:db8::1 443 false")
+    const local = "10 0 0 22 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0"
+    expect(destinationText(local) == "::1 22 true")
+    const mapped = "10 0 0 22 0 0 0 0 0 0 0 0 0 0 0 0 0 0 255 255 127 0 0 1 0 0 0 0"
+    expect(destinationText(mapped) == "127.0.0.1 22 true")
+    expect(destinationText("1 0 47 116 109 112") == "none")
+}
+
+test "the host's own services stay out of reach of a shared network" {
+    const settings = testSettings("/home/u", texts.NewList())
+    const ssh = Destination { Family = 2 Address = "127.0.0.1" Port = 22 Loopback = true }
+    expect(ConnectVerdict(settings, ssh, "curl", true).Kind == "refuse")
+    const web = Destination { Family = 2 Address = "127.0.0.1" Port = 8080 Loopback = true }
+    expect(ConnectVerdict(settings, web, "curl", true).Kind == "continue")
+    var fine = testSettings("/home/u", texts.NewList())
+    fine.Simple = false
+    const asked = ConnectVerdict(fine, web, "curl", true)
+    expect(asked.Kind == "ask" && asked.Resource == "tcp://127.0.0.1:8080")
+    var isolated = testSettings("/home/u", texts.NewList())
+    isolated.Isolated = true
+    expect(ConnectVerdict(isolated, ssh, "curl", true).Kind == "continue")
+}
+
+test "devices ask once per capability and pseudo devices never ask" {
+    const settings = testSettings("/home/u", texts.NewList())
+    expect(OpenVerdict(settings, "/dev/null", 2, "cat", "/usr/bin/cat", true).Kind == "continue")
+    expect(OpenVerdict(settings, "/dev/pts/3", 2, "cat", "/usr/bin/cat", true).Kind == "continue")
+    const camera = OpenVerdict(settings, "/dev/video0", 2, "cheese", "/usr/bin/cheese", true)
+    expect(camera.Kind == "ask" && camera.Category == "cap.camera")
+    expect(camera.Resource == "/usr/bin/cheese")
+    const other = OpenVerdict(settings, "/dev/sda", 0, "dd", "/usr/bin/dd", true)
+    expect(other.Kind == "ask" && other.Category == "device" && other.Resource == "/dev/sda")
+    expect(OpenVerdict(settings, "/dev/sda", 0, "dd", "/usr/bin/dd", false).Kind == "continue")
+}
+
+test "sockets for the kernel crypto API are refused and raw sockets ask" {
+    const settings = testSettings("/home/u", texts.NewList())
+    expect(SocketVerdict(settings, 38, 5, 0, "x", true).Kind == "refuse")
+    expect(SocketVerdict(settings, 2, 1, 0, "x", true).Kind == "continue")
+    expect(SocketVerdict(settings, 2, 3, 1, "ping", true).Kind == "ask")
+    expect(SocketVerdict(settings, 2, 3, 1, "ping", false).Kind == "continue")
+}
+
+test "what the guest writes to a host share never becomes runnable" {
+    var shares = texts.NewList()
+    shares.Append("/var/home/u/Documents")
+    const settings = testSettings("/home/u", shares)
+    const stripped = ChmodVerdict(settings, "/home/u/Documents/run.sh", 493)
+    expect(stripped.Kind == "strip" && stripped.Mode == 420)
+    expect(ChmodVerdict(settings, "/home/u/run.sh", 493).Kind == "continue")
+    expect(ChmodVerdict(settings, "/home/u/Documents/notes", 420).Kind == "continue")
+    expect(ChmodVerdict(settings, "/home/u/Documents/set", 2541).Mode == 420)
+}
+
+test "the delete guard protects personal folders and skips build output" {
+    var shares = texts.NewList()
+    shares.Append("/srv/share")
+    const guard = NewDeleteGuard("/home/u", shares)
+    expect(guard.IsProtected("/home/u/Documents"))
+    expect(guard.IsProtected("/var/home/u"))
+    expect(guard.IsProtected("/srv/share"))
+    expect(guard.Counted("/home/u/Documents/a.txt"))
+    expect(!guard.Counted("/home/u/project/node_modules/x/y.js"))
+    expect(!guard.Counted("/home/u/.local/share/ush/layers/z"))
+    expect(!guard.Counted("/etc/passwd"))
+    expect(guard.Counted("/srv/share/f"))
+    expect(guard.Where("/home/u/Documents/sub/a.txt") == "~/Documents")
+    expect(guard.Where("/home/u/a.txt") == "~")
+}
+
+test "host-backed shares come from the developer data folders and rw binds" {
+    var binds = texts.NewList()
+    binds.Append("/data:/data:rw")
+    binds.Append("/ro:/ro:ro")
+    expect(texts.Join(HostBackedShares("/h", false, binds), " ") == "/data")
+    expect(HostBackedShares("/h", true, binds).Len() == 6)
+}
+
+fn wroteScript(path String) bool {
+    match linux.WriteWhole(path, bytes.FromText("#!/bin/sh\n")) {
+        Ok: true
+        Err(error): false
+    }
+}
+
+fn handedGuest(socket String, share String, outside String) i32 {
+    const handed = HandToSupervisor(socket, false)
+    if handed != "" return 60
+    if !wroteScript(share + "/tool") return 61
+    match linux.ChangeMode(share + "/tool", 493) {
+        Ok: {}
+        Err(error): {
+            return 62
+        }
+    }
+    const shared = linux.Status(share + "/tool") else {
+        return 63
+    }
+    if (shared.Mode & 73) != 0 return 64
+    if !wroteScript(outside + "/tool") return 65
+    match linux.ChangeMode(outside + "/tool", 493) {
+        Ok: {}
+        Err(error): {
+            return 66
+        }
+    }
+    const kept = linux.Status(outside + "/tool") else {
+        return 67
+    }
+    if (kept.Mode & 73) == 0 return 68
+    match linux.ConnectInternet("127.0.0.1:22") {
+        Ok(descriptor): {
+            return 69
+        }
+        Err(error): match error {
+            Permission: {}
+            _: {
+                return 70
+            }
+        }
+    }
+    match linux.RemovePath(share) {
+        Ok: {
+            return 71
+        }
+        Err(error): {}
+    }
+    match linux.RemovePath(share + "/tool") {
+        Ok: {}
+        Err(error): {
+            return 72
+        }
+    }
+    0
+}
+
+test "a guest hands its calls to the supervisor and gets the policy" {
+    const base = Variable("TMPDIR") + "/supervise-" + format.U64(linux.MonotonicMicroseconds())
+    const home = base + "/home"
+    const share = home + "/Documents"
+    const outside = base + "/outside"
+    expect(MakeTree(share, 448))
+    expect(MakeTree(outside, 448))
+    discard linux.SetEnvironment("USH_BROKER_SOCK", base + "/no-broker.sock")
+    discard linux.SetEnvironment("USH_GUARD_EVENTS_SOCK", base + "/no-singd.sock")
+    const socket = NotifySocketPath(base + "/run", "t")
+    const listening = ListenForGuest(socket) else reason {
+        panic(reason)
+    }
+    var shares = texts.NewList()
+    shares.Append(text.Copy(share))
+    const guest = linux.Fork() else {
+        panic("cannot fork")
+    }
+    if guest == 0 {
+        linux.CloseDescriptor(listening)
+        linux.ExitNow(handedGuest(socket, share, outside))
+    }
+    const settings = testSettings(home, shares)
+    const ended = SuperviseUntilExit(listening, socket, settings, guest, -1) else {
+        panic("cannot wait")
+    }
+    expect(ended.Code == 0)
+    discard linux.RemovePath(outside + "/tool")
+    discard linux.RemovePath(outside)
+    discard linux.RemovePath(share)
+    discard linux.RemovePath(home)
+    discard linux.RemovePath(base + "/run/ush")
+    discard linux.RemovePath(base + "/run")
+    discard linux.RemovePath(base)
+}

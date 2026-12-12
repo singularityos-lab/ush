@@ -1,0 +1,354 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.format
+import std.io
+import std.text
+import texts
+
+fn RunInitStage(config Config, arguments String) i32 {
+    const profile = ResolveProfile()
+    discard linux.SetEnvironment(StageVariable(), "")
+    discard linux.SetHostName("ush-guest")
+    var storage = Variable("USH_STORAGE_DIR")
+    if storage == "" {
+        storage = text.Copy(config.StorageDir)
+    }
+    const session = Variable("USH_SESSION_ID")
+    const home = HomeDirectory()
+    const policy = LoadPolicy(PolicyPath(storage))
+    const guest = GuestFs {
+        Root = "/tmp/ush-root-" + session
+        LayerDir = storage + "/layers"
+        SessionId = session
+        RuntimeDir = Variable("USH_HOST_RUNTIME_DIR")
+        HomeDir = text.Copy(home)
+        ToolsDir = Variable("USH_TOOLS_DIR")
+        UserToolsDir = UserToolsDir()
+        ExtraBinds = copyList(config.ExtraBindMounts)
+        TrustedDevDirs = TrustedDevDirs(policy, profile.Developer)
+        Developer = profile.Developer
+    }
+    const failure = SetupGuest(guest)
+    if failure != "" {
+        Complain("ush: guest filesystem: " + failure + "\n")
+        return 1
+    }
+    if config.EnableNetNamespace && !profile.Developer && Variable("USH_LAN") != "1" {
+        ConfigureGuestNetwork()
+    }
+    EnterStartDirectory(home, Variable("USH_START_CWD"))
+    if profile.Developer {
+        SeedContainersConfig(home)
+        SeedSubIdDelegation()
+    }
+    discard linux.SetEnvironment(StageVariable(), "shell")
+    discard linux.SetEnvironment("USH_GUEST_INIT", format.U32(linux.Process()))
+    const watch = match linux.WatchSignals("10 17") {
+        Ok(found): found
+        Err(error): -1
+    }
+    var program = linux.NewProgram("/proc/self/exe", arguments)
+    program.Environment = linux.Environment()
+    program.Input = 0
+    program.Output = 1
+    program.Error = 2
+    const shell = linux.Start(program) else error {
+        Complain("ush: cannot start the guest shell: " + linux.Describe(error) + "\n")
+        return 1
+    }
+    if watch < 0 return Supervise(shell)
+    SuperviseUntilAsked(shell, watch)
+}
+
+fn Supervise(shell i32) i32 {
+    while true {
+        const ended = linux.WaitFor(-1) else {
+            return 1
+        }
+        if ended.Process == shell return StatusOf(ended)
+    }
+    1
+}
+
+fn reapShell(shell i32, asked bool) i32 {
+    while true {
+        const ended = linux.Reap() else {
+            return -1
+        }
+        if ended.Process <= 0 return -1
+        if ended.Process == shell {
+            if asked return 0
+            return StatusOf(ended)
+        }
+    }
+    - 1
+}
+
+fn askedToEnd(shell i32, watch i32, asked bool) bool {
+    var told = asked
+    while true {
+        const arrived = linux.NextSignal(watch) else {
+            return told
+        }
+        if arrived.Number == 0 return told
+        if arrived.Number == SessionEndSignal() && !told {
+            told = true
+            discard linux.Signal(shell, 1)
+        }
+    }
+    told
+}
+
+fn SuperviseUntilAsked(shell i32, watch i32) i32 {
+    const poller = linux.NewPoller() else error {
+        return Supervise(shell)
+    }
+    discard poller.Watch(watch, 1)
+    var asked = false
+    while true {
+        const status = reapShell(shell, asked)
+        if status >= 0 return status
+        const wait i64 = if asked { 3000 } else { -1 }
+        const ready = poller.Wait(wait) else error {
+            return Supervise(shell)
+        }
+        if ready.TimedOut {
+            discard linux.Signal(shell, 9)
+            continue
+        }
+        asked = askedToEnd(shell, watch, asked)
+    }
+    1
+}
+
+fn EnterStartDirectory(home String, start String) void {
+    var chosen = GuestStartDirectory(home, start)
+    if chosen == "" {
+        chosen = "/"
+    }
+    match linux.ChangeDirectory(chosen) {
+        Ok: {
+            return
+        }
+        Err(error): {}
+    }
+    if home != "" {
+        match linux.ChangeDirectory(home) {
+            Ok: {
+                return
+            }
+            Err(error): {}
+        }
+    }
+    discard linux.ChangeDirectory("/")
+}
+
+fn GuestStartDirectory(home String, start String) String {
+    const cleanHome = texts.CleanPath(home)
+    if cleanHome == "" || cleanHome == "." || cleanHome == "/" return "/"
+    const cleanStart = texts.CleanPath(start)
+    if cleanStart == cleanHome || text.StartsWith(cleanStart, cleanHome + "/") return cleanStart
+    cleanHome
+}
+
+fn RunShellStage(command String, profile Profile) i32 {
+    discard linux.SetEnvironment(StageVariable(), "")
+    discard linux.SetEnvironment("SHELL", "/usr/bin/fnsh")
+    if !profile.Developer && Exists("/run/ush/exec/ush-chown-shim.so") {
+        discard linux.SetEnvironment("LD_PRELOAD", "/run/ush/exec/ush-chown-shim.so")
+        discard linux.SetEnvironment("USH_PRELOAD_IDENTITY", "root")
+    }
+    const manager = NewPkgManager(Variable("USH_STORAGE_DIR"), Variable("USH_SESSION_ID"))
+    if manager.Prefix != "" {
+        AddPackagePaths(manager.Prefix, profile.Developer)
+        discard linux.SetEnvironment("USH_PKG_PREFIX", manager.Prefix)
+    }
+    ApplyEnvironments()
+    addGuestTools()
+    if profile.Developer {
+        prependPath("/run/ush/bin")
+    }
+    if !profile.Developer {
+        const socket = Variable("USH_NOTIF_SOCK")
+        if socket != "" {
+            const handed = HandToSupervisor(socket, false)
+            if handed != "" {
+                Complain("ush: security: seccomp notify filter not installed: " + handed + "\n")
+            }
+        }
+    }
+    startJails()
+    discard linux.SetEnvironment("USH_NOTIF_SOCK", "")
+    if !profile.Developer {
+        ConfineGuest(Variable("HOME"), Variable("XDG_RUNTIME_DIR"), Variable("USH_STORAGE_DIR"))
+    }
+    if command != "" return runCompactScript(command)
+    if !linux.IsTerminal(0) {
+        const script = ReadStdinText()
+        if script == "" return 0
+        return runCompactScript(script)
+    }
+    const fnsh = linux.FindProgram("fnsh")
+    if fnsh == "" {
+        Complain("ush: fnsh is not installed\n")
+        return 127
+    }
+    PrintBanner(profile)
+    var vector = texts.NewList()
+    vector.Append("fnsh")
+    const failed = linux.Execute(fnsh, ArgumentVector(vector))
+    Complain("ush: cannot run fnsh: " + linux.Describe(failed) + "\n")
+    127
+}
+
+fn startJails() void {
+    const runtime = Variable("XDG_RUNTIME_DIR")
+    const session = Variable("USH_SESSION_ID")
+    if runtime == "" || session == "" return
+    const path = JailSocketPath(runtime, session)
+    const started = StartJailLauncher(path)
+    if started != "" {
+        Complain("ush: jail: " + started + "\n")
+        return
+    }
+    discard linux.SetEnvironment("USH_JAIL_SOCK", path)
+}
+
+// Puts what packages install in front of the search paths. A developer
+// shell registers the libraries with the loader instead, because
+// LD_LIBRARY_PATH would follow it into containers and shadow their own.
+fn AddPackagePaths(prefix String, developer bool) void {
+    const bins = texts.Join(PackageBinFolders(prefix), ":")
+    discard linux.SetEnvironment("PATH", bins + ":" + Variable("PATH"))
+    const libraries = PackageLibraryFolders(prefix)
+    if developer && registeredWithLoader(libraries) return
+    const existing = Variable("LD_LIBRARY_PATH")
+    if existing == "" {
+        discard linux.SetEnvironment("LD_LIBRARY_PATH", texts.Join(libraries, ":"))
+        return
+    }
+    discard linux.SetEnvironment("LD_LIBRARY_PATH", texts.Join(libraries, ":") + ":" + existing)
+}
+
+// The folders packages install programs into, searched in this order.
+fn PackageBinFolders(prefix String) texts.List {
+    var folders = texts.NewList()
+    folders.Append(prefix + "/usr/bin")
+    folders.Append(prefix + "/usr/sbin")
+    folders.Append(prefix + "/usr/games")
+    folders.Append(prefix + "/bin")
+    folders.Append(prefix + "/sbin")
+    folders
+}
+
+// The folders packages install libraries into, searched in this order.
+fn PackageLibraryFolders(prefix String) texts.List {
+    var folders = texts.NewList()
+    folders.Append(prefix + "/usr/lib/" + Triplet())
+    folders.Append(prefix + "/usr/lib")
+    folders.Append(prefix + "/lib/" + Triplet())
+    folders.Append(prefix + "/lib")
+    folders
+}
+
+fn registeredWithLoader(libraries texts.List) bool {
+    const content = texts.Join(libraries, "\n") + "\n"
+    match linux.WriteWhole("/etc/ld.so.conf.d/00-ush-pkglayer.conf", bytes.FromText(content)) {
+        Ok: {}
+        Err(error): {
+            return false
+        }
+    }
+    const program = linux.FindProgram("ldconfig")
+    if program != "" {
+        var vector = texts.NewList()
+        vector.Append("ldconfig")
+        discard linux.RunTool(linux.NewTool(program, ArgumentVector(vector)))
+    }
+    true
+}
+
+fn GuestToolsFolder(executable String) String {
+    const bin = DirName(executable)
+    DirName(bin) + "/lib/ush/bin"
+}
+
+fn addGuestTools() void {
+    const executable = HostExecutable()
+    if executable == "" return
+    const folder = GuestToolsFolder(executable)
+    if !IsDirectory(folder) return
+    prependPath(folder)
+}
+
+fn prependPath(folder String) void {
+    const current = Variable("PATH")
+    if current == "" {
+        discard linux.SetEnvironment("PATH", folder + ":/usr/local/bin:/usr/bin:/bin")
+        return
+    }
+    discard linux.SetEnvironment("PATH", folder + ":" + current)
+}
+
+fn PrintBanner(profile Profile) void {
+    const motd = texts.Trim(Variable("USH_MOTD"))
+    if motd != "" {
+        discard io.WriteStdoutText("\n" + motd + "\n\n")
+        return
+    }
+    const session = paint("2", "session " + Variable("USH_SESSION_ID"))
+    if profile.Developer {
+        discard io.WriteStdoutText("\n" + paint("1;38;5;202", "dsh") + "  " + session + "\n")
+        const warning = paint("1;38;5;202", "NOT a security sandbox")
+        const notice = ": code you run here has a real dev machine.\n\n"
+        discard io.WriteStdoutText("  " + warning + notice)
+        return
+    }
+    discard io.WriteStdoutText("\n" + paint("1;34", "ush") + "  " + session + "\n")
+    const install = paint("1", "pkg install <name>")
+    const help = paint("1", "pkg help")
+    discard io.WriteStdoutText("  Use " + install + " to install software.\n")
+    discard io.WriteStdoutText("  Use " + help + " for the list of pkg commands.\n\n")
+    printModelNoticeOnce(Variable("HOME"))
+}
+
+fn printModelNoticeOnce(home String) void {
+    if home == "" return
+    const marker = home + "/.ush_intro_seen"
+    if Exists(marker) return
+    const headline = paint("33", "Your real files are safe by default.")
+    discard io.WriteStdoutText(
+        "\n  " + headline + " You can read your whole home, but\n" +
+        "  changes are saved inside the sandbox. To work on the real files in a folder,\n" +
+        "  run " + paint("1", "perm trust-dir") + " there, then " +
+        paint("1", "restart") + ".\n\n"
+    )
+    discard linux.WriteWhole(marker, bytes.FromText("1\n"))
+    discard linux.ChangeMode(marker, 384)
+}
+
+fn paint(code String, value String) String {
+    escape() + "[" + code + "m" + value + escape() + "[0m"
+}
+
+fn escape() String {
+    texts.FromCode(27)
+}
+
+fn ExecutableVariable() String {
+    "USH_EXE"
+}
+
+// The path ush was started from, as the parent saw it before entering the
+// guest. After the pivot /proc/self/exe names the file relative to the
+// mount that holds it, which need not be a path the guest can open.
+fn HostExecutable() String {
+    const recorded = Variable(ExecutableVariable())
+    if recorded != "" return recorded
+    match linux.ReadLink("/proc/self/exe") {
+        Ok(found): found
+        Err(error): ""
+    }
+}

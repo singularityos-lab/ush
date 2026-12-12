@@ -2,91 +2,91 @@ BINARY_USH     := ush
 BINARY_BROKER  := ush-broker
 INSTALL_DIR    := $(HOME)/.local/bin
 SYSTEMD_DIR    := $(HOME)/.config/systemd/user
+BUILD_DIR      := build
 
-VERSION        := 0.1.0
-LDFLAGS        := -X github.com/singularityos-lab/ush/internal/config.AppVersion=$(VERSION)
+FOUNDATION  ?= foundation
+FOUNDATIONC ?= foundationc
+MEMBERS     := core ush $(wildcard ush-broker)
 
-.PHONY: all build build-shim build-ush build-broker install uninstall test redteam test-dsh clean fmt vet kill
+.PHONY: all build build-shim build-programs install uninstall test lint fmt redteam test-dsh clean kill
 
 all: build
 
-build: build-shim build-ush build-broker
+build: build-shim build-programs
 
 CC ?= cc
-SHIM_SRC := internal/preload/csrc/ush-chown-shim.c
-SHIM_SO  := internal/preload/ush-chown-shim.so
+SHIM_SRC := native/ush-chown-shim.c
+SHIM_SO  := $(BUILD_DIR)/ush-chown-shim.so
 
 build-shim:
 	@echo "-> build LD_PRELOAD shim"
+	@mkdir -p $(BUILD_DIR)
 	@$(CC) -shared -fPIC -O2 -o $(SHIM_SO) $(SHIM_SRC)
 
-build-ush:
-	@echo "-> build ush"
-	@go build -ldflags "$(LDFLAGS)" -o $(BINARY_USH) ./cmd/ush
-
-build-broker:
-	@echo "-> build ush-broker"
-	@go build -ldflags "$(LDFLAGS)" -o $(BINARY_BROKER) ./cmd/ush-broker
+build-programs:
+	@echo "-> build ush and ush-broker"
+	@$(FOUNDATION) build . -o $(BUILD_DIR)
 
 install: build
 	@echo "-> install binaries to $(INSTALL_DIR)"
 	@mkdir -p $(INSTALL_DIR)
-	@install -m 755 $(BINARY_USH) $(INSTALL_DIR)/$(BINARY_USH)
-	@install -m 755 $(BINARY_BROKER) $(INSTALL_DIR)/$(BINARY_BROKER)
+	@install -m 755 $(BUILD_DIR)/$(BINARY_USH) $(INSTALL_DIR)/$(BINARY_USH)
+	@if [ -f $(BUILD_DIR)/$(BINARY_BROKER) ]; then install -m 755 $(BUILD_DIR)/$(BINARY_BROKER) $(INSTALL_DIR)/$(BINARY_BROKER); fi
 	@echo "  link dsh (developer profile) to ush"
 	@ln -sf $(BINARY_USH) $(INSTALL_DIR)/dsh
+	@echo "  link the guest commands to ush in $(INSTALL_DIR)/../lib/ush/bin"
+	@mkdir -p $(INSTALL_DIR)/../lib/ush/bin
+	@for tool in perm cpak run restart dsh bwrap pkg apt apt-get apt-cache apt-mark dpkg dpkg-reconfigure systemctl scan guard quarantine code git; do ln -sf $(INSTALL_DIR)/$(BINARY_USH) $(INSTALL_DIR)/../lib/ush/bin/$$tool; done
 	@echo "  install prebuilt LD_PRELOAD shim to $(INSTALL_DIR)/../lib/ush"
 	@mkdir -p $(INSTALL_DIR)/../lib/ush
 	@install -m 644 $(SHIM_SO) $(INSTALL_DIR)/../lib/ush/ush-chown-shim.so
-	@echo "-> install systemd unit to $(SYSTEMD_DIR)"
-	@mkdir -p $(SYSTEMD_DIR)
-	@install -m 644 systemd/ush-broker.service $(SYSTEMD_DIR)/ush-broker.service
-	@echo "-> reloading systemd daemon (--user)"
-	@systemctl --user daemon-reload
-	@echo "-> enabling and restarting ush-broker.service (--user)"
-	@systemctl --user enable ush-broker.service
-	@systemctl --user restart ush-broker.service
-	@echo "OK USH installed and broker service is active"
+	@if command -v systemctl >/dev/null 2>&1; then \
+		echo "-> install systemd unit to $(SYSTEMD_DIR)"; \
+		mkdir -p $(SYSTEMD_DIR); \
+		install -m 644 systemd/ush-broker.service $(SYSTEMD_DIR)/ush-broker.service; \
+		systemctl --user daemon-reload; \
+		systemctl --user enable ush-broker.service; \
+		systemctl --user restart ush-broker.service; \
+	fi
+	@echo "OK USH installed"
 
 uninstall:
-	@echo "-> stopping and disabling ush-broker.service"
-	@systemctl --user stop ush-broker.service 2>/dev/null || true
-	@systemctl --user disable ush-broker.service 2>/dev/null || true
-	@echo "-> removing binaries and service unit"
-	@rm -f $(INSTALL_DIR)/$(BINARY_USH) $(INSTALL_DIR)/$(BINARY_BROKER)
-	@rm -f $(SYSTEMD_DIR)/ush-broker.service
-	@systemctl --user daemon-reload
+	@if command -v systemctl >/dev/null 2>&1; then \
+		systemctl --user stop ush-broker.service 2>/dev/null || true; \
+		systemctl --user disable ush-broker.service 2>/dev/null || true; \
+		rm -f $(SYSTEMD_DIR)/ush-broker.service; \
+		systemctl --user daemon-reload; \
+	fi
+	@rm -f $(INSTALL_DIR)/$(BINARY_USH) $(INSTALL_DIR)/$(BINARY_BROKER) $(INSTALL_DIR)/dsh
+	@rm -f $(INSTALL_DIR)/../lib/ush/ush-chown-shim.so
+	@rm -rf $(INSTALL_DIR)/../lib/ush/bin
 	@echo "OK removed"
 
 test:
-	@echo "-> test"
-	@go test ./...
+	@$(FOUNDATION) test core
 
-# Adversarial end-to-end harness: drives ush non-interactively and answers
-# broker prompts via AUTO mode, replaying breach scenarios. See test/redteam.
+lint:
+	@for member in $(MEMBERS); do \
+		$(FOUNDATIONC) format --check $$member || exit 1; \
+		$(FOUNDATIONC) imports --check $$member || exit 1; \
+		(cd $$member && $(FOUNDATIONC) lint .) || exit 1; \
+	done
+
+fmt:
+	@for member in $(MEMBERS); do \
+		$(FOUNDATIONC) format --write $$member; \
+		$(FOUNDATIONC) imports --write $$member; \
+	done
+
 redteam: build
 	@bash test/redteam/run.sh
 
-# Nested-container smoke test for the dsh developer profile. Must run inside a
-# dsh session (podman/distrobox live there).
 test-dsh:
 	@dsh -c "bash $(CURDIR)/test/dsh/podman-test.sh"
 
 kill:
-	@echo "-> killing ush processes"
-	@systemctl --user stop ush-broker.service 2>/dev/null || true
 	@pkill -TERM -x $(BINARY_USH) 2>/dev/null || true
 	@pkill -TERM -x $(BINARY_BROKER) 2>/dev/null || true
-	@sleep 1
-	@pkill -KILL -x $(BINARY_USH) 2>/dev/null || true
-	@pkill -KILL -x $(BINARY_BROKER) 2>/dev/null || true
-	@echo "OK killed"
 
 clean:
-	@rm -f $(BINARY_USH) $(BINARY_BROKER)
-
-fmt:
-	@gofmt -w .
-
-vet:
-	@go vet ./...
+	@rm -rf $(BUILD_DIR)

@@ -1,0 +1,61 @@
+package ush.broker
+
+import linux
+import std.bytes
+import std.text
+import texts
+import ush.core
+
+struct AuditEntry {
+    Session String
+    Category String
+    Resource String
+    Scope String
+    Decision String
+    Source String
+    Reason String
+    Origin String
+}
+
+fn NewAuditEntry(session String, category String, resource String) AuditEntry {
+    AuditEntry {
+        Session = text.Copy(session)
+        Category = text.Copy(category)
+        Resource = text.Copy(resource)
+        Scope = ""
+        Decision = ""
+        Source = ""
+        Reason = ""
+        Origin = ""
+    }
+}
+
+fn auditField(line String, key String, value String, always bool) String {
+    if !always && value == "" return text.Copy(line)
+    line + "," + texts.JSONText(key) + ":" + texts.JSONText(value)
+}
+
+fn AuditLine(entry AuditEntry, stamp String) String {
+    var line = "{\"ts\":" + texts.JSONText(stamp)
+    line = auditField(line, "session", entry.Session, true)
+    line = auditField(line, "category", entry.Category, true)
+    line = auditField(line, "resource", entry.Resource, true)
+    line = auditField(line, "scope", entry.Scope, false)
+    line = auditField(line, "decision", entry.Decision, true)
+    line = auditField(line, "source", entry.Source, true)
+    line = auditField(line, "reason", entry.Reason, false)
+    line = auditField(line, "origin", entry.Origin, false)
+    line + "}\n"
+}
+
+fn WriteAudit(folder String, entry AuditEntry) void {
+    const moment = core.NowLocal()
+    if !core.MakeTree(folder, 448) return
+    const path = folder + "/" + core.DayStamp(moment) + ".jsonl"
+    const flags = linux.WriteOnlyFlag() | linux.CreateFlag() | linux.AppendFlag()
+    const descriptor = linux.OpenFile(path, flags, 384) else {
+        return
+    }
+    discard linux.WriteAll(descriptor, bytes.FromText(AuditLine(entry, core.TimeStamp(moment))))
+    linux.CloseDescriptor(descriptor)
+}

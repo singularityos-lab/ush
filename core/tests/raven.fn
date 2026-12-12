@@ -1,0 +1,169 @@
+package ush.core
+
+import linux
+import std.fs
+import texts
+
+fn ravenScratch() String {
+    var parent = Variable("TMPDIR")
+    if parent == "" {
+        parent = "/tmp"
+    }
+    match fs.CreateTempDirectory(parent, "raven-") {
+        Ok(found): found
+        Err(error): ""
+    }
+}
+
+fn ravenPut(path String, content String) void {
+    discard MakeTree(texts.CleanPath(path + "/.."), 493)
+    match fs.WriteTextAtomic(path, content, 1048576) {
+        Ok: {}
+        Err(error): expect(false)
+    }
+}
+
+test "stat finds a file of a lower layer" {
+    const root = ravenScratch()
+    ravenPut(root + "/lower/file.txt", "hello")
+    const vfs = NewRavenVfs(texts.Fields(root + "/lower"), root + "/upper") else {
+        expect(false)
+        return
+    }
+    const info = RavenStat(vfs, "/file.txt") else {
+        expect(false)
+        return
+    }
+    expect(info.Name == "file.txt" && !info.Directory && info.Size == 5)
+    discard fs.RemoveTree(root, 4096, 16)
+}
+
+test "the upper layer wins and writes land there" {
+    const root = ravenScratch()
+    ravenPut(root + "/lower/file.txt", "from lower")
+    const loaded = NewRavenVfs(texts.Fields(root + "/lower"), root + "/upper") else {
+        expect(false)
+        return
+    }
+    var vfs = loaded
+    const before = RavenReadFile(vfs, "/file.txt") else {
+        expect(false)
+        return
+    }
+    expect(before == "from lower")
+    const written = match RavenWriteFile(&vfs, "/file.txt", "written") {
+        Ok: true
+        Err(why): false
+    }
+    expect(written)
+    const after = RavenReadFile(vfs, "/file.txt") else {
+        expect(false)
+        return
+    }
+    expect(after == "written")
+    const nested = match RavenWriteFile(&vfs, "/a/b/c.txt", "deep") {
+        Ok: true
+        Err(why): false
+    }
+    expect(nested)
+    const deep = RavenReadFile(vfs, "a/b/c.txt") else {
+        expect(false)
+        return
+    }
+    expect(deep == "deep")
+    const folder = RavenStat(vfs, "/a/b") else {
+        expect(false)
+        return
+    }
+    expect(folder.Directory)
+    discard fs.RemoveTree(root, 4096, 16)
+}
+
+test "a whiteout hides a lower file" {
+    const root = ravenScratch()
+    ravenPut(root + "/lower/gone.txt", "x")
+    const loaded = NewRavenVfs(texts.Fields(root + "/lower"), root + "/upper") else {
+        expect(false)
+        return
+    }
+    var vfs = loaded
+    const present = match RavenStat(vfs, "/gone.txt") {
+        Ok(info): true
+        Err(why): false
+    }
+    expect(present)
+    discard RavenRemove(&vfs, "/gone.txt")
+    const hidden = match RavenStat(vfs, "/gone.txt") {
+        Ok(info): false
+        Err(why): true
+    }
+    expect(hidden)
+    const unreadable = match RavenReadFile(vfs, "/gone.txt") {
+        Ok(found): false
+        Err(why): true
+    }
+    expect(unreadable)
+    discard fs.RemoveTree(root, 4096, 16)
+}
+
+test "listing merges the layers and drops hidden names" {
+    const root = ravenScratch()
+    ravenPut(root + "/lower/a.txt", "a")
+    ravenPut(root + "/lower/b.txt", "b")
+    ravenPut(root + "/upper/c.txt", "c")
+    ravenPut(root + "/upper/.wh.b.txt", "")
+    const vfs = NewRavenVfs(texts.Fields(root + "/lower"), root + "/upper") else {
+        expect(false)
+        return
+    }
+    const names = RavenListDir(vfs, "/").Sorted()
+    expect(texts.Join(names, ",") == "a.txt,c.txt")
+    discard fs.RemoveTree(root, 4096, 16)
+}
+
+test "a missing lower layer is an error" {
+    const missing = match NewRavenVfs(texts.Fields("/nonexistent-raven-layer"), "/nowhere") {
+        Ok(vfs): false
+        Err(why): true
+    }
+    expect(missing)
+}
+
+test "hashing skips whiteouts and symbolic links" {
+    const root = ravenScratch()
+    ravenPut(root + "/usr/bin/foo", "abc")
+    ravenPut(root + "/usr/bin/.wh.bar", "")
+    discard linux.SymbolicLink("foo", root + "/usr/bin/link")
+    const hashes = HashLayer(root)
+    expect(texts.Join(hashes.Paths, ",") == "/usr/bin/foo")
+    expect(hashes.Sums.At(0) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    discard fs.RemoveTree(root, 4096, 16)
+}
+
+test "the baseline sorts files into shadowed, modified and new" {
+    const root = ravenScratch()
+    ravenPut(root + "/layer/usr/bin/sh", "evil")
+    ravenPut(root + "/layer/usr/lib/keep.so", "same")
+    ravenPut(root + "/layer/opt/app/new", "n")
+    const same = FileSha256(root + "/layer/usr/lib/keep.so") else {
+        expect(false)
+        return
+    }
+    ravenPut(
+        root + "/baseline.json",
+        "{\"files\":{\"/usr/bin/sh\":\"00\",\"/usr/lib/keep.so\":\"" + same + "\"}}"
+    )
+    const diff = DiffAgainstBaseline(root + "/layer", root + "/baseline.json") else {
+        expect(false)
+        return
+    }
+    expect(texts.Join(diff.Shadowed, ",") == "/usr/bin/sh,/usr/lib/keep.so")
+    expect(texts.Join(diff.Modified, ",") == "/usr/bin/sh")
+    expect(texts.Join(diff.New, ",") == "/opt/app/new")
+    const broken = match ParseBaseline("{\"files\":{\"/x\":1}}") {
+        Ok(found): false
+        Err(why): true
+    }
+    expect(broken)
+    discard fs.RemoveTree(root, 4096, 16)
+}

@@ -1,0 +1,274 @@
+package ush.core
+
+import linux
+import std.format
+import std.json
+import std.parse
+import std.text
+import texts
+
+struct CpakRequest {
+    Operation String
+    Package String
+    Flatpak bool
+
+    fn Copy(self) CpakRequest {
+        CpakRequest {
+            Operation = text.Copy(self.Operation)
+            Package = text.Copy(self.Package)
+            Flatpak = self.Flatpak
+        }
+    }
+}
+
+struct BrokerRequest {
+    Method String
+    Category String
+    Resource String
+    Reason String
+    Session String
+    App String
+    Enable bool
+    Origin String
+    Pin String
+    Action String
+    Detail String
+    HasCpak bool
+    Cpak CpakRequest
+
+    fn Copy(self) BrokerRequest {
+        BrokerRequest {
+            Method = text.Copy(self.Method)
+            Category = text.Copy(self.Category)
+            Resource = text.Copy(self.Resource)
+            Reason = text.Copy(self.Reason)
+            Session = text.Copy(self.Session)
+            App = text.Copy(self.App)
+            Enable = self.Enable
+            Origin = text.Copy(self.Origin)
+            Pin = text.Copy(self.Pin)
+            Action = text.Copy(self.Action)
+            Detail = text.Copy(self.Detail)
+            HasCpak = self.HasCpak
+            Cpak = self.Cpak.Copy()
+        }
+    }
+}
+
+struct BrokerResponse {
+    Decision String
+    Trusted bool
+    Permissions String
+    Error String
+    Policy String
+    Enabled bool
+    Ok bool
+    Message String
+    Locked bool
+    UnlockArmed bool
+    UnlockCount i64
+
+    fn Copy(self) BrokerResponse {
+        BrokerResponse {
+            Decision = text.Copy(self.Decision)
+            Trusted = self.Trusted
+            Permissions = text.Copy(self.Permissions)
+            Error = text.Copy(self.Error)
+            Policy = text.Copy(self.Policy)
+            Enabled = self.Enabled
+            Ok = self.Ok
+            Message = text.Copy(self.Message)
+            Locked = self.Locked
+            UnlockArmed = self.UnlockArmed
+            UnlockCount = self.UnlockCount
+        }
+    }
+}
+
+fn NewBrokerRequest(method String) BrokerRequest {
+    BrokerRequest {
+        Method = text.Copy(method)
+        Category = ""
+        Resource = ""
+        Reason = ""
+        Session = ""
+        App = ""
+        Enable = false
+        Origin = ""
+        Pin = ""
+        Action = ""
+        Detail = ""
+        HasCpak = false
+        Cpak = CpakRequest { Operation = "" Package = "" Flatpak = false }
+    }
+}
+
+fn EmptyResponse() BrokerResponse {
+    BrokerResponse {
+        Decision = ""
+        Trusted = false
+        Permissions = ""
+        Error = ""
+        Policy = ""
+        Enabled = false
+        Ok = false
+        Message = ""
+        Locked = false
+        UnlockArmed = false
+        UnlockCount = 0
+    }
+}
+
+fn FailureResponse(reason String) BrokerResponse {
+    var response = EmptyResponse()
+    response.Error = text.Copy(reason)
+    response
+}
+
+fn BrokerSocketPath() String {
+    const configured = Variable("USH_BROKER_SOCK")
+    if configured != "" return configured
+    RuntimeDirectory() + "/ush/broker.sock"
+}
+
+fn RuntimeDirectory() String {
+    const runtime = Variable("XDG_RUNTIME_DIR")
+    if runtime != "" return runtime
+    "/run/user/" + format.U32(linux.UserId())
+}
+
+fn jsonJoin(line String, key String) String {
+    if line == "{" return line + texts.JSONText(key) + ":"
+    line + "," + texts.JSONText(key) + ":"
+}
+
+fn jsonField(line String, key String, value String) String {
+    if value == "" return text.Copy(line)
+    jsonJoin(line, key) + texts.JSONText(value)
+}
+
+fn jsonFlag(line String, key String, value bool) String {
+    if !value return text.Copy(line)
+    jsonJoin(line, key) + "true"
+}
+
+fn jsonNumber(line String, key String, value i64) String {
+    if value == 0 return text.Copy(line)
+    jsonJoin(line, key) + format.I64(value)
+}
+
+fn cpakText(request CpakRequest) String {
+    var line = jsonJoin("{", "operation") + texts.JSONText(request.Operation)
+    line = jsonField(line, "package", request.Package)
+    line = jsonFlag(line, "flatpak", request.Flatpak)
+    line + "}"
+}
+
+fn RequestLine(request BrokerRequest) String {
+    var line = "{"
+    line = jsonField(line, "method", request.Method)
+    line = jsonField(line, "category", request.Category)
+    line = jsonField(line, "resource", request.Resource)
+    line = jsonField(line, "reason", request.Reason)
+    line = jsonField(line, "session", request.Session)
+    line = jsonField(line, "app", request.App)
+    line = jsonFlag(line, "enable", request.Enable)
+    line = jsonField(line, "origin", request.Origin)
+    line = jsonField(line, "pin", request.Pin)
+    line = jsonField(line, "action", request.Action)
+    line = jsonField(line, "detail", request.Detail)
+    if request.HasCpak {
+        line = jsonJoin(line, "cpak") + cpakText(request.Cpak)
+    }
+    line + "}\n"
+}
+
+fn ResponseLine(response BrokerResponse) String {
+    var line = "{"
+    line = jsonField(line, "decision", response.Decision)
+    line = jsonFlag(line, "trusted", response.Trusted)
+    line = jsonField(line, "permissions", response.Permissions)
+    line = jsonField(line, "error", response.Error)
+    line = jsonField(line, "policy", response.Policy)
+    line = jsonFlag(line, "enabled", response.Enabled)
+    line = jsonFlag(line, "ok", response.Ok)
+    line = jsonField(line, "message", response.Message)
+    line = jsonFlag(line, "locked", response.Locked)
+    line = jsonFlag(line, "unlock_armed", response.UnlockArmed)
+    line = jsonNumber(line, "unlock_count", response.UnlockCount)
+    line + "}\n"
+}
+
+fn ParseRequestLine(line String) Option<BrokerRequest> {
+    const parsed = json.Parse(texts.Trim(line)) else {
+        return .None
+    }
+    var object = match parsed {
+        Object(found): found
+        _: {
+            return .None
+        }
+    }
+    var request = NewBrokerRequest("")
+    JSONText(&object, "method", &request.Method)
+    JSONText(&object, "category", &request.Category)
+    JSONText(&object, "resource", &request.Resource)
+    JSONText(&object, "reason", &request.Reason)
+    JSONText(&object, "session", &request.Session)
+    JSONText(&object, "app", &request.App)
+    JSONFlag(&object, "enable", &request.Enable)
+    JSONText(&object, "origin", &request.Origin)
+    JSONText(&object, "pin", &request.Pin)
+    JSONText(&object, "action", &request.Action)
+    JSONText(&object, "detail", &request.Detail)
+    match object.Take("cpak") {
+        Some(value): match value {
+            Object(found): {
+                var cpak = found
+                request.HasCpak = true
+                JSONText(&cpak, "operation", &request.Cpak.Operation)
+                JSONText(&cpak, "package", &request.Cpak.Package)
+                JSONFlag(&cpak, "flatpak", &request.Cpak.Flatpak)
+            }
+            _: {}
+        }
+        None: {}
+    }
+    .Some(request)
+}
+
+fn ParseResponseLine(line String) Option<BrokerResponse> {
+    const parsed = json.Parse(texts.Trim(line)) else {
+        return .None
+    }
+    var object = match parsed {
+        Object(found): found
+        _: {
+            return .None
+        }
+    }
+    var response = EmptyResponse()
+    JSONText(&object, "decision", &response.Decision)
+    JSONFlag(&object, "trusted", &response.Trusted)
+    JSONText(&object, "permissions", &response.Permissions)
+    JSONText(&object, "error", &response.Error)
+    JSONText(&object, "policy", &response.Policy)
+    JSONFlag(&object, "enabled", &response.Enabled)
+    JSONFlag(&object, "ok", &response.Ok)
+    JSONText(&object, "message", &response.Message)
+    JSONFlag(&object, "locked", &response.Locked)
+    JSONFlag(&object, "unlock_armed", &response.UnlockArmed)
+    match object.Take("unlock_count") {
+        Some(value): match value {
+            Number(found): match parse.I64(found) {
+                Ok(count): {
+                    response.UnlockCount = count
+                }
+                _: {}
+            }
+            _: {}
+        }
+        None: {}
+    }
+    .Some(response)
+}

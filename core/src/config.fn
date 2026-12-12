@@ -1,0 +1,140 @@
+package ush.core
+
+import std.env
+import std.fs
+import std.json
+import std.text
+import texts
+
+struct Config {
+    StorageDir String
+    BrokerBusName String
+    NetworkBackend String
+    OverlayBackend String
+    EnablePidNamespace bool
+    EnableNetNamespace bool
+    ExtraBindMounts texts.List
+    LogLevel String
+    PermissionMode String
+}
+
+fn DefaultConfig() Config {
+    Config {
+        StorageDir = DataHome() + "/ush"
+        BrokerBusName = "dev.sinty.ush.Broker"
+        NetworkBackend = "pasta"
+        OverlayBackend = "kernel"
+        EnablePidNamespace = true
+        EnableNetNamespace = true
+        ExtraBindMounts = texts.NewList()
+        LogLevel = "error"
+        PermissionMode = ""
+    }
+}
+
+fn Variable(name String) String {
+    const found = env.Get(name) else {
+        return ""
+    }
+    match found {
+        Some(value): text.Copy(value)
+        None: ""
+    }
+}
+
+fn HomeDirectory() String {
+    Variable("HOME")
+}
+
+fn DataHome() String {
+    const configured = Variable("XDG_DATA_HOME")
+    if configured != "" return configured
+    HomeDirectory() + "/.local/share"
+}
+
+fn ConfigHome() String {
+    const configured = Variable("XDG_CONFIG_HOME")
+    if configured != "" return configured
+    HomeDirectory() + "/.config"
+}
+
+fn ConfigPath() String {
+    ConfigHome() + "/ush/config.json"
+}
+
+fn LoadConfig() Result<Config, String> {
+    var config = DefaultConfig()
+    const present = match fs.Exists(ConfigPath()) {
+        Ok(found): found
+        Err(error): false
+    }
+    if !present return .Ok(config)
+    const source = fs.ReadTextSync(ConfigPath(), 1048576) else {
+        return .Err("cannot read " + ConfigPath())
+    }
+    const parsed = json.Parse(source) else {
+        return .Err(ConfigPath() + " is not valid JSON")
+    }
+    var root = match parsed {
+        Object(object): object
+        _: {
+            return .Err(ConfigPath() + " must hold a JSON object")
+        }
+    }
+    JSONText(&root, "storage_dir", &config.StorageDir)
+    JSONText(&root, "broker_bus_name", &config.BrokerBusName)
+    JSONText(&root, "network_backend", &config.NetworkBackend)
+    JSONText(&root, "overlay_backend", &config.OverlayBackend)
+    JSONText(&root, "log_level", &config.LogLevel)
+    JSONText(&root, "permission_mode", &config.PermissionMode)
+    JSONFlag(&root, "enable_pid_namespace", &config.EnablePidNamespace)
+    JSONFlag(&root, "enable_net_namespace", &config.EnableNetNamespace)
+    match root.Take("extra_bind_mounts") {
+        Some(value): match value {
+            Array(items): {
+                var list = items
+                var more = true
+                while more {
+                    match list.PopFront() {
+                        Some(item): match item {
+                            Text(entry): config.ExtraBindMounts.Append(text.Copy(entry))
+                            _: {}
+                        }
+                        None: {
+                            more = false
+                        }
+                    }
+                }
+            }
+            _: {}
+        }
+        None: {}
+    }
+    .Ok(config)
+}
+
+fn JSONText(&root json.Object, key String, &target String) void {
+    match root.Take(key) {
+        Some(value): match value {
+            Text(found): {
+                if found != "" {
+                    target = text.Copy(found)
+                }
+            }
+            _: {}
+        }
+        None: {}
+    }
+}
+
+fn JSONFlag(&root json.Object, key String, &target bool) void {
+    match root.Take(key) {
+        Some(value): match value {
+            Bool(found): {
+                target = found
+            }
+            _: {}
+        }
+        None: {}
+    }
+}

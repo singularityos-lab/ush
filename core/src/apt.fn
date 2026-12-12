@@ -1,0 +1,501 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.format
+import std.fs
+import std.text
+import texts
+
+fn ExecDir() String {
+    "/run/ush/exec"
+}
+
+fn AptSecurityFlags() texts.List {
+    texts.Fields(
+        "-o Dir::Etc::trusted=/dev/null -o Dir::Etc::trustedparts=/dev/null " +
+        "-o Dir::Etc::sourceparts=/dev/null -o Dir::Etc::parts=/dev/null " +
+        "-o Dir::Etc::preferencesparts=/dev/null " +
+        "-o Dir::Etc::sourcelist=/etc/apt/sources.list"
+    )
+}
+
+fn AptStateDir() String {
+    const home = Variable("HOME")
+    if home != "" return home + "/.local/share/ush/apt-state"
+    "/run/ush/apt-state"
+}
+
+// Finds an apt or dpkg program, staged ones first; a bare name when none is
+// there, so starting it reports the failure.
+fn FindAptBin(name String) String {
+    const folders = texts.Fields(ExecDir() + " /usr/local/bin /usr/bin /bin")
+    var index = 0
+    while index < folders.Len() {
+        const path = folders.At(index) + "/" + name
+        index += 1
+        if Reachable(path) return path
+    }
+    text.Copy(name)
+}
+
+// Tells whether apt runs from the tools ush downloads, which need their own
+// libraries, tables and state.
+fn AptBootstrapped(program String) bool {
+    const tools = Variable("USH_TOOLS_DIR")
+    if tools == "" return false
+    text.StartsWith(program, tools) || text.StartsWith(program, ExecDir() + "/")
+}
+
+// The folder apt keeps its package lists in for this session.
+fn AptListsDir() String {
+    if AptBootstrapped(FindAptBin("apt-get")) return AptStateDir() + "/lists"
+    "/var/lib/apt/lists"
+}
+
+fn PackageHookNames() texts.List {
+    texts.Fields(
+        "gtk-update-icon-cache update-alternatives update-desktop-database " +
+        "update-mime-database start-stop-daemon"
+    )
+}
+
+// Names ush answers with success and nothing else, standing in for system
+// tools a package script calls that make no sense inside the guest.
+fn IsNoOpTool(name String) bool {
+    if name == "ldconfig" || name == "shadowconfig" return true
+    PackageHookNames().Contains(name)
+}
+
+fn createPackageHooks() Result<String, String> {
+    var base = Variable("TMPDIR")
+    if base == "" {
+        base = "/tmp"
+    }
+    const folder = base + "/ush-pkg-hooks-" + format.U32(linux.Process())
+    discard fs.RemoveTree(folder, 64, 2)
+    if !MakeTree(folder, 448) return .Err("pkg hooks: cannot create " + folder)
+    var self = ExecDir() + "/ush"
+    if !Reachable(self) {
+        self = HostExecutable()
+    }
+    if self == "" return .Err("pkg hooks: cannot find ush")
+    const names = PackageHookNames()
+    var index = 0
+    while index < names.Len() {
+        const path = folder + "/" + names.At(index)
+        index += 1
+        match linux.SymbolicLink(self, path) {
+            Ok: {}
+            Err(error): {
+                discard fs.RemoveTree(folder, 64, 2)
+                return .Err("pkg hooks: " + linux.Describe(error))
+            }
+        }
+    }
+    .Ok(folder)
+}
+
+fn PreloadShim() Result<String, String> {
+    const shim = ExecDir() + "/ush-chown-shim.so"
+    match linux.Status(shim) {
+        Ok(found): .Ok(shim)
+        Err(error): .Err(
+            "LD_PRELOAD shim missing at " + shim + ": stat " + shim + ": " +
+            linux.Describe(error)
+        )
+    }
+}
+
+// The environment of this program as a list, without APT_CONFIG, which
+// would point apt at a configuration outside the guest.
+fn cleanAptEnvironment() texts.List {
+    const entries = texts.Split(linux.Environment(), 0)
+    var kept = texts.NewList()
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        if entry == "" || text.StartsWith(entry, "APT_CONFIG=") continue
+        kept.Append(text.Copy(entry))
+    }
+    kept
+}
+
+fn withEntry(entries texts.List, name String, value String) texts.List {
+    var kept = texts.NewList()
+    const prefix = name + "="
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        if text.StartsWith(entry, prefix) continue
+        kept.Append(text.Copy(entry))
+    }
+    kept.Append(prefix + value)
+    kept
+}
+
+fn environmentText(entries texts.List) String {
+    if entries.Len() == 0 return ""
+    texts.Join(entries, "\0") + "\0"
+}
+
+fn appendAll(&list texts.List, more texts.List) void {
+    var index = 0
+    while index < more.Len() {
+        list.Append(text.Copy(more.At(index)))
+        index += 1
+    }
+}
+
+fn option(&list texts.List, value String) void {
+    list.Append("-o")
+    list.Append(text.Copy(value))
+}
+
+fn AdminDirOf(prefix String) String {
+    prefix + "/var/lib/dpkg"
+}
+
+// Prepares the dpkg database of the package root: its folders, a status
+// file that already provides usr-is-merged, and debconf's own files.
+fn EnsurePkgAdminDir(prefix String) Result<String, String> {
+    const admin = AdminDirOf(prefix)
+    const folders = texts.Fields("/ /info /updates /triggers")
+    var index = 0
+    while index < folders.Len() {
+        var path = admin + folders.At(index)
+        if folders.At(index) == "/" {
+            path = text.Copy(admin)
+        }
+        index += 1
+        if !MakeTree(path, 493) return .Err("mkdir " + path + ": cannot create")
+    }
+    const status = admin + "/status"
+    if !Exists(status) {
+        match linux.WriteWhole(status, bytes.FromText(mergedUsrStatus())) {
+            Ok: {}
+            Err(error): {
+                return .Err("open " + status + ": " + linux.Describe(error))
+            }
+        }
+        discard linux.ChangeMode(status, 420)
+    }
+    const seedList = admin + "/info/sinty-usr-is-merged.list"
+    if !Exists(seedList) {
+        discard linux.WriteWhole(seedList, bytes.FromText(""))
+        discard linux.ChangeMode(seedList, 420)
+    }
+    const unincorporated = admin + "/triggers/Unincorp"
+    if !Exists(unincorporated) {
+        discard linux.WriteWhole(unincorporated, bytes.FromText(""))
+        discard linux.ChangeMode(unincorporated, 420)
+    }
+    match ensureDebconfInPkgroot(prefix) {
+        Ok: {}
+        Err(why): LogWarn("pkg: debconf setup in pkgroot failed", Fields("err\0" + why))
+    }
+    .Ok(admin)
+}
+
+fn mergedUsrStatus() String {
+    "Package: sinty-usr-is-merged\n" +
+        "Status: install ok installed\n" +
+        "Priority: required\n" +
+        "Section: oldlibs\n" +
+        "Installed-Size: 1\n" +
+        "Maintainer: Sinty <root@localhost>\n" +
+        "Architecture: all\n" +
+        "Multi-Arch: foreign\n" +
+        "Version: 1\n" +
+        "Provides: usr-is-merged\n" +
+        "Description: Sinty base is merged-usr\n" +
+        " The base /usr is already merged (/bin,/lib,/sbin symlink into /usr), so\n" +
+        " usr-is-merged is satisfied and usrmerge must not be installed in the guest.\n"
+}
+
+fn minimalDebconf() String {
+    "# Debconf config\nConfig: configdb\nTemplates: templatedb\n\n" +
+        "Name: configdb\nDriver: File\nMode: 644\n" +
+        "Filename: /var/cache/debconf/config.dat\n\n" +
+        "Name: templatedb\nDriver: File\nMode: 644\n" +
+        "Filename: /var/cache/debconf/templates.dat\n"
+}
+
+fn ensureDebconfInPkgroot(prefix String) Result<void, String> {
+    const etc = prefix + "/etc"
+    if !MakeTree(etc, 493) return .Err("mkdir " + etc + ": cannot create")
+    const conf = etc + "/debconf.conf"
+    if !Exists(conf) {
+        var content = minimalDebconf()
+        match fs.ReadTextSync("/etc/debconf.conf", 1048576) {
+            Ok(found): {
+                content = text.Copy(found)
+            }
+            Err(error): {}
+        }
+        match linux.WriteWhole(conf, bytes.FromText(content)) {
+            Ok: {}
+            Err(error): {
+                return .Err("open " + conf + ": " + linux.Describe(error))
+            }
+        }
+        discard linux.ChangeMode(conf, 420)
+    }
+    const cache = prefix + "/var/cache/debconf"
+    if !MakeTree(cache, 493) return .Err("mkdir " + cache + ": cannot create")
+    const files = texts.Fields("config.dat templates.dat passwords.dat")
+    var index = 0
+    while index < files.Len() {
+        const path = cache + "/" + files.At(index)
+        index += 1
+        if Exists(path) continue
+        discard linux.WriteWhole(path, bytes.FromText(""))
+        discard linux.ChangeMode(path, 384)
+    }
+    .Ok
+}
+
+// The dpkg options that point an apt run at the package root.
+fn PrefixAptOptions(prefix String, admin String) texts.List {
+    var list = texts.NewList()
+    option(&list, "Dpkg::Options::=--instdir=" + prefix)
+    option(&list, "Dpkg::Options::=--admindir=" + admin)
+    option(&list, "Dir::State::status=" + admin + "/status")
+    option(&list, "Dpkg::Options::=--force-script-chrootless")
+    option(&list, "Dpkg::Options::=--no-triggers")
+    option(&list, "Dpkg::Options::=--force-depends")
+    list
+}
+
+fn globName(name String, pattern String) bool {
+    const star = match text.Find(pattern, "*") {
+        Some(at): at
+        None: {
+            return name == pattern
+        }
+    }
+    const head = texts.Slice(pattern, 0, star)
+    const tail = texts.Slice(pattern, star + 1, text.ByteLen(pattern))
+    if !text.StartsWith(name, head) return false
+    const size = text.ByteLen(name)
+    var cursor = text.ByteLen(head)
+    while cursor <= size {
+        if globName(texts.Slice(name, cursor, size), tail) return true
+        cursor += 1
+    }
+    false
+}
+
+// Lists the runtime libraries the image's own C library and compiler
+// runtime provide; a Debian copy of any of them would shadow the image's.
+fn HostRuntimeLibraries() texts.List {
+    texts.Fields(
+        "libc.so.6 libm.so.6 libmvec.so.1 libpthread.so.0 libdl.so.2 " +
+        "librt.so.1 libresolv.so.2 libutil.so.1 libanl.so.1 " +
+        "libBrokenLocale.so.1 libc_malloc_debug.so.0 libmemusage.so " +
+        "libpcprofile.so libnsl.so.1 libnss_compat.so.2 libnss_dns.so.2 " +
+        "libnss_files.so.2 libnss_hesiod.so.2 libthread_db.so.1 " +
+        "libgcc_s.so.1"
+    )
+}
+
+// Lists the package root paths, relative to its top, that must never hold
+// a Debian C library, compiler runtime or dynamic loader.
+fn coreLibraryGlobs() texts.List {
+    var globs = texts.Fields(
+        "usr/lib/*/libc-*.so usr/lib/*/ld-linux*.so* lib/*/ld-linux*.so* " +
+        "usr/lib/*/ld-*.so*"
+    )
+    const libraries = HostRuntimeLibraries()
+    var index = 0
+    while index < libraries.Len() {
+        globs.Append("usr/lib/*/" + libraries.At(index))
+        globs.Append("lib/*/" + libraries.At(index))
+        index += 1
+    }
+    globs
+}
+
+// Removes the C library and dynamic loader a Debian package may drop into
+// the package root: the guest must keep running on the image's own.
+fn CleanupCoreLibsFromPkgroot(prefix String) void {
+    const globs = coreLibraryGlobs()
+    var index = 0
+    while index < globs.Len() {
+        const pattern = globs.At(index)
+        index += 1
+        const slash = match text.Find(pattern, "/*/") {
+            Some(at): at
+            None: {
+                continue
+            }
+        }
+        const base = prefix + "/" + texts.Slice(pattern, 0, slash)
+        const leaf = texts.Slice(pattern, slash + 3, text.ByteLen(pattern))
+        removeCoreMatches(prefix, base, leaf)
+    }
+    RemoveLoaders(prefix)
+}
+
+// Drops any dynamic loader a package put at the top of a library folder of
+// the package root. Through the merged-usr links such a loader lands over the
+// host's own (/usr/lib/ld-linux-*), and Debian's is a link into a multiarch
+// folder the host may not have, which would leave every program in the guest
+// without a loader.
+fn RemoveLoaders(pkgroot String) void {
+    const folders = texts.Fields("usr/lib usr/lib64")
+    var index = 0
+    while index < folders.Len() {
+        const folder = pkgroot + "/" + folders.At(index)
+        index += 1
+        if IsLink(folder) || !IsDirectory(folder) continue
+        const names = Names(folder)
+        var at = 0
+        while at < names.Len() {
+            const name = names.At(at)
+            at += 1
+            if !text.StartsWith(name, "ld-linux") continue
+            const path = folder + "/" + name
+            match linux.RemovePath(path) {
+                Ok: LogInfo("fs: removed a dynamic loader from pkgroot", Fields("path\0" + path))
+                Err(error): {}
+            }
+        }
+    }
+}
+
+fn removeCoreMatches(prefix String, base String, leaf String) void {
+    const folders = Names(base)
+    var index = 0
+    while index < folders.Len() {
+        const folder = base + "/" + folders.At(index)
+        index += 1
+        const names = Names(folder)
+        var at = 0
+        while at < names.Len() {
+            const name = names.At(at)
+            at += 1
+            if !globName(name, leaf) continue
+            removeCoreLibrary(prefix, folder + "/" + name)
+        }
+    }
+}
+
+fn removeCoreLibrary(prefix String, path String) void {
+    if IsLink(path) {
+        match linux.ReadLink(path) {
+            Ok(target): {
+                if text.StartsWith(target, "/") && !text.StartsWith(target, prefix) return
+            }
+            Err(error): {}
+        }
+    }
+    match linux.RemovePath(path) {
+        Ok: LogInfo("pkg: removed conflicting core lib from pkgroot", Fields("path\0" + path))
+        Err(error): {}
+    }
+}
+
+// On a developer guest, links the C library names a toolchain looks for in
+// the multiarch folder to the image's own libraries.
+fn EnsureDevGlibcSymlinks(prefix String) void {
+    const multiarch = prefix + "/usr/lib/" + Triplet()
+    if !MakeTree(multiarch, 493) {
+        LogWarn(
+            "pkg: dev glibc symlink dir failed",
+            Fields("dir\0" + multiarch + "\0err\0cannot create")
+        )
+        return
+    }
+    const libraries = HostRuntimeLibraries()
+    var index = 0
+    while index < libraries.Len() {
+        const library = libraries.At(index)
+        index += 1
+        const target = "/usr/lib/" + library
+        if !Reachable(target) continue
+        const link = multiarch + "/" + library
+        if Exists(link) continue
+        match linux.SymbolicLink(target, link) {
+            Ok: {}
+            Err(error): LogWarn(
+                "pkg: dev glibc symlink failed",
+                Fields("link\0" + link + "\0target\0" + target + "\0err\0" + linux.Describe(error))
+            )
+        }
+    }
+    LogInfo("pkg: dev pkgroot core libs symlinked to host glibc", Fields("dir\0" + multiarch))
+}
+
+// Shows the package root's shared data over /usr/share, so icons, schemas
+// and data files of installed packages are found where programs look.
+fn BindPkgShareDirs(prefix String) void {
+    const source = prefix + "/usr/share"
+    if !Exists(source) return
+    const merged = "lowerdir=" + source + ":/usr/share"
+    match linux.Mount("overlay", "/usr/share", "overlay", 0, merged + ",userxattr") {
+        Ok: {
+            return
+        }
+        Err(error): {}
+    }
+    match linux.Mount("overlay", "/usr/share", "overlay", 0, merged) {
+        Ok: {}
+        Err(error): LogDebug(
+            "pkg: /usr/share overlay unavailable (data dirs via pkgroot PATH)",
+            Fields("err\0" + linux.Describe(error))
+        )
+    }
+}
+
+fn moveAsideUnwritable(folder String, names texts.List) void {
+    var index = 0
+    while index < names.Len() {
+        const path = folder + "/" + names.At(index)
+        index += 1
+        match linux.OpenToAppend(path) {
+            Ok(descriptor): linux.CloseDescriptor(descriptor)
+            Err(error): {
+                match error {
+                    Permission: {
+                        discard linux.Rename(path, path + ".unwritable")
+                    }
+                    _: {}
+                }
+            }
+        }
+    }
+}
+
+// Colours and trims one line apt prints; nothing for the status chatter
+// and blank lines it is not worth showing.
+fn FilterAptLine(line String) Option<String> {
+    var trimmed = text.Copy(line)
+    while text.EndsWith(trimmed, "\r") || text.EndsWith(trimmed, "\n") {
+        trimmed = texts.Slice(trimmed, 0, text.ByteLen(trimmed) - 1)
+    }
+    if trimmed == "" return .None
+    if text.StartsWith(trimmed, "pmstatus:") || text.StartsWith(trimmed, "status:") {
+        return .None
+    }
+    if text.StartsWith(trimmed, "Setting up ") {
+        trimmed = paint("0;32", trimmed)
+    }
+    if text.StartsWith(trimmed, "dpkg: error") || text.StartsWith(trimmed, "E: ") {
+        trimmed = paint("1;31", trimmed)
+    }
+    if text.Contains(trimmed, "chown:") || text.Contains(trimmed, "changing ownership") {
+        trimmed = paint("2", trimmed)
+    }
+    .Some(trimmed)
+}
+
+// Tells whether a path leads to something, following links.
+fn Reachable(path String) bool {
+    match linux.Status(path) {
+        Ok(found): true
+        Err(error): false
+    }
+}

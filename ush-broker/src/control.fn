@@ -1,0 +1,279 @@
+package ush.broker
+
+import linux
+import std.bytes
+import std.format
+import std.json
+import std.parse
+import std.text
+import texts
+import ush.core
+
+struct Chore {
+    Id u64
+    Kind String
+    Step i32
+    Descriptor i32
+    Framed bool
+    HeaderRead i32
+    Length u64
+    Collected String
+    Deadline u64
+    Until u64
+    Reply Reply
+    Request core.BrokerRequest
+    Origin Origin
+    Peer linux.Peer
+    Note String
+    Flag bool
+
+    fn Copy(self) Chore {
+        Chore {
+            Id = self.Id
+            Kind = text.Copy(self.Kind)
+            Step = self.Step
+            Descriptor = self.Descriptor
+            Framed = self.Framed
+            HeaderRead = self.HeaderRead
+            Length = self.Length
+            Collected = text.Copy(self.Collected)
+            Deadline = self.Deadline
+            Until = self.Until
+            Reply = self.Reply.Copy()
+            Request = self.Request.Copy()
+            Origin = self.Origin.Copy()
+            Peer = self.Peer
+            Note = text.Copy(self.Note)
+            Flag = self.Flag
+        }
+    }
+}
+
+struct Answer {
+    Reached bool
+    Failure String
+    Ok bool
+    Error String
+    State String
+    Body String
+
+    fn Copy(self) Answer {
+        Answer {
+            Reached = self.Reached
+            Failure = text.Copy(self.Failure)
+            Ok = self.Ok
+            Error = text.Copy(self.Error)
+            State = text.Copy(self.State)
+            Body = text.Copy(self.Body)
+        }
+    }
+}
+
+fn AtomControlSocket() String {
+    const configured = core.Variable("USH_ATOM_CONTROL_SOCK")
+    if configured != "" return configured
+    "/run/atom/control.sock"
+}
+
+fn AtomBridgeSocket() String {
+    const bridge = core.Variable("USH_ATOM_SDB_CONTROL_SOCK")
+    if bridge != "" return bridge
+    const configured = core.Variable("USH_ATOM_CONTROL_SOCK")
+    if configured != "" return configured
+    "/run/atom/sdb-control.sock"
+}
+
+fn RecoverySocket() String {
+    const configured = core.Variable("USH_ATOM_RECOVERY_SOCK")
+    if configured != "" return configured
+    "/run/atom-recovery.sock"
+}
+
+fn SdbSocket() String {
+    const configured = core.Variable("USH_SDB_SOCK")
+    if configured != "" return configured
+    "/run/sinty-sdb.sock"
+}
+
+fn Microseconds(milliseconds u64) u64 {
+    milliseconds * 1000
+}
+
+fn frameOf(payload String) own bytes.Bytes {
+    const size = text.ByteLen(payload)
+    const created = bytes.NewBuilder(size + 4)
+    var builder = match created {
+        Ok(found): found
+        Err(problem): {
+            return bytes.FromText("")
+        }
+    }
+    discard builder.WriteByte((size >> 24) & 255)
+    discard builder.WriteByte((size >> 16) & 255)
+    discard builder.WriteByte((size >> 8) & 255)
+    discard builder.WriteByte(size & 255)
+    discard builder.Write(bytes.FromText(payload))
+    match builder.Finish() {
+        Ok(framed): framed
+        Err(problem): bytes.FromText("")
+    }
+}
+
+fn atomCommand(command String) String {
+    "{\"cmd\":" + texts.JSONText(command) + "}"
+}
+
+fn httpRequest(method String, path String, body String) String {
+    var request = method + " " + path + " HTTP/1.1\r\nHost: atom-recovery\r\nConnection: close\r\n"
+    if body != "" {
+        request = request + "Content-Type: application/json\r\nContent-Length: " +
+            format.U64(text.ByteLen(body)) + "\r\n"
+    }
+    request + "\r\n" + body
+}
+
+fn unreached(reason String) Answer {
+    Answer {
+        Reached = false
+        Failure = text.Copy(reason)
+        Ok = false
+        Error = ""
+        State = ""
+        Body = ""
+    }
+}
+
+fn atomAnswer(document String) Answer {
+    var answer = unreached("init control: read: unreadable reply")
+    const parsed = json.Parse(document) else {
+        return answer
+    }
+    var object = match parsed {
+        Object(found): found
+        _: {
+            return answer
+        }
+    }
+    answer.Reached = true
+    answer.Failure = ""
+    core.JSONFlag(&object, "ok", &answer.Ok)
+    core.JSONText(&object, "error", &answer.Error)
+    core.JSONText(&object, "state", &answer.State)
+    answer
+}
+
+fn httpAnswer(response String) Answer {
+    const split = texts.Cut(response, "\r\n\r\n")
+    if !split.Found return unreached("recovery agent: unparsable response")
+    const status = texts.Fields(texts.Cut(split.Before, "\r\n").Before)
+    if status.Len() < 2 return unreached("recovery agent: unparsable response")
+    if status.At(1) != "200" return unreached("recovery agent: status " + status.At(1))
+    var answer = unreached("")
+    answer.Reached = true
+    answer.Body = text.Copy(split.After)
+    answer
+}
+
+fn AtomError(answer Answer) String {
+    if answer.Error == "" return "no reason given"
+    text.Copy(answer.Error)
+}
+
+fn SdbObserved() Option<bool> {
+    const connected = linux.ConnectLocal(SdbSocket(), 2000) else error {
+        match error {
+            NotFound: {
+                return .Some(false)
+            }
+            Other(code): {
+                if code == 111 return .Some(false)
+                return .None
+            }
+            _: {
+                return .None
+            }
+        }
+    }
+    linux.CloseDescriptor(connected)
+    .Some(true)
+}
+
+fn NewChore(kind String, reply Reply, request core.BrokerRequest, peer linux.Peer) Chore {
+    Chore {
+        Id = 0
+        Kind = text.Copy(kind)
+        Step = 0
+        Descriptor = -1
+        Framed = false
+        HeaderRead = 0
+        Length = 0
+        Collected = ""
+        Deadline = 0
+        Until = 0
+        Reply = reply.Copy()
+        Request = request.Copy()
+        Origin = ParseOrigin(request.Origin)
+        Peer = peer
+        Note = ""
+        Flag = false
+    }
+}
+
+fn readTask(&work Chore) Option<Answer> {
+    if work.Framed && work.HeaderRead < 4 {
+        const wanted = match u64.From(4 - work.HeaderRead) {
+            Ok(found): found
+            Err(problem): 0
+        }
+        const head = linux.ReadSome(work.Descriptor, wanted) else error {
+            return .Some(unreached("init control: read: " + linux.Describe(error)))
+        }
+        const size = match head.Len() {
+            Ok(found): found
+            Err(problem): 0
+        }
+        if size == 0 return .Some(unreached("init control: read: connection closed"))
+        var index u64 = 0
+        while index < size {
+            const value = match head.At(index) {
+                Ok(found): found
+                Err(problem): 0
+            }
+            work.Length = work.Length * 256 + value
+            work.HeaderRead += 1
+            index += 1
+        }
+        if work.Length > 8388608 return .Some(unreached("frame too large"))
+        if work.HeaderRead == 4 && work.Length == 0 return .Some(atomAnswer(""))
+        return .None
+    }
+    var limit u64 = 65536
+    if work.Framed {
+        limit = work.Length - text.ByteLen(work.Collected)
+    }
+    const chunk = linux.ReadSome(work.Descriptor, limit) else error {
+        return .Some(unreached("read: " + linux.Describe(error)))
+    }
+    const piece = chunk.Text() else {
+        return .Some(unreached("reply is not text"))
+    }
+    if text.ByteLen(piece) == 0 {
+        if work.Framed return .Some(unreached("init control: read: connection closed"))
+        return .Some(httpAnswer(work.Collected))
+    }
+    work.Collected = work.Collected + piece
+    if work.Framed && text.ByteLen(work.Collected) >= work.Length {
+        return .Some(atomAnswer(work.Collected))
+    }
+    if !work.Framed && text.ByteLen(work.Collected) > 65536 {
+        return .Some(unreached("recovery agent: reply too long"))
+    }
+    .None
+}
+
+fn parseCount(value String) i64 {
+    match parse.I64(value) {
+        Ok(found): found
+        Err(problem): 0
+    }
+}

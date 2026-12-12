@@ -1,0 +1,95 @@
+package ush.core
+
+import std.text
+import texts
+
+fn RiskSafe() String {
+    "SAFE"
+}
+
+fn RiskWarn() String {
+    "WARN"
+}
+
+fn RiskBlock() String {
+    "BLOCK"
+}
+
+// Orders the risks so that a higher one outweighs a lower one.
+fn RiskRank(risk String) u32 {
+    if risk == RiskBlock() return 2
+    if risk == RiskWarn() return 1
+    0
+}
+
+// Sorts a maintainer script by what it does: loading modules, setuid bits,
+// capabilities, device nodes or kernel tunables block; services, users,
+// alternatives and the linker cache call for attention.
+fn ClassifyScript(content String) String {
+    if blocking(content) return RiskBlock()
+    if warning(content) return RiskWarn()
+    RiskSafe()
+}
+
+fn blocking(content String) bool {
+    if spaced(content, "chmod", "+s") || text.Contains(content, "setcap") return true
+    if spaced(content, "chown", "root") return true
+    if anyOf(content, "modprobe insmod rmmod /proc/sys/ /sys/") return true
+    spaced(content, "mknod", "")
+}
+
+fn warning(content String) bool {
+    if spaced(content, "systemctl", "enable start stop restart daemon-reload") return true
+    if text.Contains(content, "dbus-send") || spaced(content, "gdbus", "call") return true
+    if anyOf(content, "adduser useradd groupadd update-rc.d invoke-rc.d") return true
+    anyOf(content, "ldconfig update-alternatives")
+}
+
+fn anyOf(content String, words String) bool {
+    const list = texts.Fields(words)
+    var index = 0
+    while index < list.Len() {
+        if text.Contains(content, list.At(index)) return true
+        index += 1
+    }
+    false
+}
+
+fn spaced(content String, word String, followers String) bool {
+    const size = text.ByteLen(content)
+    var from u64 = 0
+    while from < size {
+        const rest = texts.Slice(content, from, size)
+        const at = match text.Find(rest, word) {
+            Some(found): found
+            None: {
+                return false
+            }
+        }
+        var cursor = from + at + text.ByteLen(word)
+        const start = cursor
+        while cursor < size && scriptBlank(texts.ByteAt(content, cursor)) {
+            cursor += 1
+        }
+        if cursor > start && followedBy(texts.Slice(content, cursor, size), followers) {
+            return true
+        }
+        from = from + at + 1
+    }
+    false
+}
+
+fn followedBy(rest String, followers String) bool {
+    if followers == "" return true
+    const list = texts.Fields(followers)
+    var index = 0
+    while index < list.Len() {
+        if text.StartsWith(rest, list.At(index)) return true
+        index += 1
+    }
+    false
+}
+
+fn scriptBlank(value u64) bool {
+    value == 32 || value == 9 || value == 10 || value == 12 || value == 13
+}

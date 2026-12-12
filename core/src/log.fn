@@ -1,0 +1,59 @@
+package ush.core
+
+import texts
+
+// Writes a debug line when USH_LOG_LEVEL lets it through. Fields come
+// in key and value pairs.
+fn LogDebug(message String, fields texts.List) void {
+    logAt(0, "DEBUG", message, fields)
+}
+
+// Writes an informational line.
+fn LogInfo(message String, fields texts.List) void {
+    logAt(1, "INFO", message, fields)
+}
+
+// Writes a warning.
+fn LogWarn(message String, fields texts.List) void {
+    logAt(2, "WARN", message, fields)
+}
+
+// Writes an error.
+fn LogError(message String, fields texts.List) void {
+    logAt(3, "ERROR", message, fields)
+}
+
+// Makes the key and value pairs a log line carries.
+fn Fields(pairs String) texts.List {
+    texts.Split(pairs, 0)
+}
+
+// The lowest level written for a USH_LOG_LEVEL value: debug 0, info 1,
+// warn 2, error 3. An empty value keeps ush quiet, as the Go ush does
+// without -v.
+fn LogThreshold(level String) i32 {
+    const name = texts.Lower(level)
+    if name == "" return 3
+    if name == "debug" return 0
+    if name == "warn" || name == "warning" return 2
+    if name == "error" return 3
+    1
+}
+
+// Writes one line as Go's slog JSON handler does.
+fn LogLine(stamp String, level String, message String, fields texts.List) String {
+    var line = "{\"time\":" + texts.JSONText(stamp) + ",\"level\":" +
+        texts.JSONText(level) + ",\"msg\":" + texts.JSONText(message)
+    var index = 0
+    while index + 1 < fields.Len() {
+        line = line + "," + texts.JSONText(fields.At(index)) + ":" +
+            texts.JSONText(fields.At(index + 1))
+        index += 2
+    }
+    line + "}\n"
+}
+
+fn logAt(rank i32, level String, message String, fields texts.List) void {
+    if rank < LogThreshold(Variable("USH_LOG_LEVEL")) return
+    Complain(LogLine(TimeStamp(NowLocal()), level, message, fields))
+}

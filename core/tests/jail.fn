@@ -1,0 +1,146 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.format
+import texts
+
+test "a jail profile reads its grants and network" {
+    const profile = ParseJailProfile(
+        "{\"rw\": [\"/srv/data/\", \"relative\"], \"ro\": [\"/opt/tools\"], \"net\": \"shared\"}",
+        "editor"
+    )
+    expect(profile.Name == "editor")
+    expect(profile.ReadWrite.Len() == 1)
+    expect(profile.ReadWrite.At(0) == "/srv/data")
+    expect(profile.ReadOnly.Len() == 1)
+    expect(profile.ReadOnly.At(0) == "/opt/tools")
+    expect(profile.SharedNetwork)
+    const denied = ParseJailProfile("not json", "other")
+    expect(denied.ReadWrite.Len() == 0 && denied.ReadOnly.Len() == 0)
+    expect(!denied.SharedNetwork)
+}
+
+test "a jail request survives the trip and drops the jail wiring" {
+    var arguments = texts.NewList()
+    arguments.Append("/usr/bin/app")
+    arguments.Append("--flag")
+    arguments.Append("")
+    const request = JailRequest {
+        Directory = "/home/u/work"
+        Name = "app"
+        Program = "/usr/bin/app"
+        Arguments = arguments
+        Environment = "HOME=/home/u\0LD_PRELOAD=/run/ush/exec/shim.so\0USH_JAIL_SOCK=/x\0LANG=C\0"
+    }
+    const parsed = match ParseJailRequest(JailRequestText(request)) {
+        Some(found): found
+        None: panic("the request did not parse")
+    }
+    expect(parsed.Directory == "/home/u/work")
+    expect(parsed.Name == "app" && parsed.Program == "/usr/bin/app")
+    expect(parsed.Arguments.Len() == 3)
+    expect(parsed.Arguments.At(1) == "--flag" && parsed.Arguments.At(2) == "")
+    expect(parsed.Environment == "HOME=/home/u\0LANG=C\0")
+    match ParseJailRequest("2\0/\0a\0/a\01\0a\0") {
+        Some(found): fail("a request of another version parsed")
+        None: {}
+    }
+}
+
+fn wroteText(path String, content String) bool {
+    match linux.WriteWhole(path, bytes.FromText(content)) {
+        Ok: true
+        Err(error): false
+    }
+}
+
+fn jailed(words String) i32 {
+    RunInJail(texts.Fields(words))
+}
+
+fn becomeGuest() i32 {
+    const user = linux.UserId()
+    const group = linux.GroupId()
+    match linux.Unshare(linux.NewUserNamespace() | linux.NewMountNamespace()) {
+        Ok: {}
+        Err(error): {
+            return 90
+        }
+    }
+    const self = linux.Process()
+    discard linux.DenySetGroups(self)
+    match linux.WriteIdMap(self, "uid_map", SingleMap(u64.From(user))) {
+        Ok: {}
+        Err(error): {
+            return 91
+        }
+    }
+    match linux.WriteIdMap(self, "gid_map", SingleMap(u64.From(group))) {
+        Ok: {}
+        Err(error): {
+            return 92
+        }
+    }
+    match linux.Mount("tmpfs", "/run", "tmpfs", 0, "mode=0755") {
+        Ok: {}
+        Err(error): {
+            return 93
+        }
+    }
+    0
+}
+
+fn jailGuest(base String) i32 {
+    const became = becomeGuest()
+    if became != 0 return became
+    const home = base + "/home"
+    discard linux.SetEnvironment("HOME", home)
+    const started = StartJailLauncher(JailSocketPath(base + "/run", "t"))
+    if started != "" return 94
+    discard linux.SetEnvironment("USH_JAIL_SOCK", JailSocketPath(base + "/run", "t"))
+    jailChecks(base, home)
+}
+
+fn jailChecks(base String, home String) i32 {
+    if jailed("test -e " + base + "/granted") != 0 return 80
+    if jailed("test -e " + base + "/secret") != 1 return 81
+    if jailed("touch " + base + "/granted/written") != 1 return 82
+    if Exists(base + "/granted/written") return 96
+    homeChecks(base, home)
+}
+
+fn homeChecks(base String, home String) i32 {
+    if jailed("touch " + home + "/made") != 0 return 83
+    if !Exists(home + "/.ush-apps/touch/made") return 84
+    if Exists(home + "/made") return 85
+    if jailed("touch " + base + "/open/new") != 0 return 86
+    if !Exists(base + "/open/new") return 87
+    if jailed("touch " + base + "/secret") != 1 return 88
+    if jailed("no-such-program-anywhere") != 127 return 89
+    0
+}
+
+test "an app run in a jail sees only what its profile grants" {
+    const base = Variable("TMPDIR") + "/jail-" + format.U64(linux.MonotonicMicroseconds())
+    const apps = base + "/home/.config/ush/apps"
+    expect(MakeTree(apps, 448))
+    expect(MakeTree(base + "/granted", 448))
+    expect(MakeTree(base + "/open", 448))
+    expect(wroteText(base + "/secret", "hidden"))
+    expect(wroteText(apps + "/test.json", "{\"ro\": [\"" + base + "/granted\"]}"))
+    expect(wroteText(apps + "/touch.json", "{\"rw\": [\"" + base + "/open\"]}"))
+    const guest = linux.Fork() else {
+        panic("cannot fork")
+    }
+    if guest == 0 {
+        linux.ExitNow(jailGuest(base))
+    }
+    const ended = linux.WaitFor(guest) else {
+        panic("cannot wait")
+    }
+    if ended.Code != 0 || ended.Signal != 0 {
+        const signal = format.I32(ended.Signal)
+        panic("jail guest ended with " + format.I32(ended.Code) + " signal " + signal)
+    }
+}

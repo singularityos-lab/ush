@@ -1,0 +1,64 @@
+package ush.core
+
+import linux
+import std.bytes
+import texts
+
+test "developer arguments survive the sentinel" {
+    var arguments = texts.NewList()
+    arguments.Append("-c")
+    arguments.Append("make \"all\" && echo done")
+    const parsed = match ParseDeveloperArguments(DeveloperArgumentsText(arguments)) {
+        Some(found): found
+        None: panic("the arguments did not parse")
+    }
+    expect(parsed.Len() == 2)
+    expect(parsed.At(1) == "make \"all\" && echo done")
+    match ParseDeveloperArguments("[1, 2]") {
+        Some(found): fail("numbers parsed as arguments")
+        None: {}
+    }
+}
+
+fn askedInit(ready i32) i32 {
+    const watch = linux.WatchSignals("10 17") else {
+        return 50
+    }
+    const shell = linux.Start(linux.NewProgram("/usr/bin/sleep", "sleep\0" + "30\0")) else {
+        return 51
+    }
+    discard linux.WriteAll(ready, bytes.FromText("r"))
+    linux.CloseDescriptor(ready)
+    SuperviseUntilAsked(shell, watch)
+}
+
+test "an init asked to end the session stops the shell and reports success" {
+    const ready = linux.Pipe() else {
+        panic("cannot open a pipe")
+    }
+    const init = linux.Fork() else {
+        panic("cannot fork")
+    }
+    if init == 0 {
+        linux.CloseDescriptor(ready.Reader)
+        linux.ExitNow(askedInit(ready.Writer))
+    }
+    linux.CloseDescriptor(ready.Writer)
+    const told = linux.ReadSome(ready.Reader, 1) else {
+        panic("the init did not start the shell")
+    }
+    const size = told.Len() else {
+        panic("no length")
+    }
+    expect(size == 1)
+    const started = linux.MonotonicMicroseconds()
+    match linux.Signal(init, SessionEndSignal()) {
+        Ok: {}
+        Err(error): panic("cannot ask the init")
+    }
+    const ended = linux.WaitFor(init) else {
+        panic("cannot wait")
+    }
+    expect(ended.Code == 0)
+    expect(linux.MonotonicMicroseconds() - started < 10000000)
+}

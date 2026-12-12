@@ -1,0 +1,958 @@
+package ush.core
+
+// The C source of the LD_PRELOAD shim, as native/ush-chown-shim.c holds it,
+// for building the shim where a compiler is installed.
+fn ShimSource() String {
+    shimPart0() +
+        shimPart1() +
+        shimPart2() +
+        shimPart3() +
+        shimPart4() +
+        shimPart5() +
+        shimPart6() +
+        shimPart7() +
+        shimPart8() +
+        shimPart9() +
+        shimPart10() +
+        shimPart11() +
+        shimPart12() +
+        shimPart13() +
+        shimPart14() +
+        shimPart15() +
+        shimPart16() +
+        shimPart17() +
+        shimPart18() +
+        shimPart19() +
+        shimPart20()
+}
+
+fn shimPart0() String {
+    "#define _GNU_SOURCE\n" +
+        "#include <dlfcn.h>\n" +
+        "#include <errno.h>\n" +
+        "#include <unistd.h>\n" +
+        "#include <sys/types.h>\n" +
+        "#include <sys/stat.h>\n" +
+        "#include <sys/syscall.h>\n" +
+        "#include <fcntl.h>\n" +
+        "#include <stdarg.h>\n" +
+        "#include <stdlib.h>\n" +
+        "#include <string.h>\n" +
+        "#include <limits.h>\n" +
+        "#include <stdio.h>\n" +
+        "\n" +
+        "static int is_ro_error(int e) {\n" +
+        "    // EPERM/EACCES/EROFS are typical FS errors.\n" +
+        "    // EINVAL is returned by chown() when the target UID/GID is not mapped in th" +
+        "e namespace.\n" +
+        "    // ENOENT must remain visible: faking success for missing files corrupts dpk" +
+        "g's\n" +
+        "    // unpack/restore flow (for example when replacing /usr/bin/perl).\n" +
+        "    return e == EPERM || e == EACCES || e == EROFS || e == EINVAL;\n" +
+        "}\n" +
+        "\n" +
+        "static int is_write_flags(int flags) {\n" +
+        "    return (flags & O_CREAT) || (flags & O_TRUNC) || (flags & O_APPEND) ||\n" +
+        "           ((flags & O_ACCMODE) == O_WRONLY) || ((flags & O_ACCMODE) == O_RDWR);" +
+        "\n" +
+        "}\n" +
+        "\n" +
+        "static char *redirect_path(const char *path) {\n" +
+        "    // Path redirection is disabled: dpkg installs with --instdir=/ so writes go" +
+        "\n" +
+        "    // through the /usr fuse-overlayfs, which also covers execve. This shim now" +
+        "\n" +
+        "    // does identity (uid/gid) remapping only.\n" +
+        "    (void)path;\n" +
+        "    return NULL;\n" +
+        "}\n" +
+        "\n" +
+        "static void ensure_parent_dirs(const char *path) {\n" +
+        "    if (!path) return;\n" +
+        "\n" +
+        "    char tmp[PATH_MAX];\n" +
+        "    size_t len = strlen(path);\n"
+}
+
+fn shimPart1() String {
+    "    if (len >= sizeof(tmp)) return;\n" +
+        "    memcpy(tmp, path, len + 1);\n" +
+        "\n" +
+        "    for (char *p = tmp + 1; *p; p++) {\n" +
+        "        if (*p != '/') continue;\n" +
+        "        *p = '\\0';\n" +
+        "        syscall(SYS_mkdirat, AT_FDCWD, tmp, 0755);\n" +
+        "        *p = '/';\n" +
+        "    }\n" +
+        "}\n" +
+        "\n" +
+        "static uid_t get_host_uid() {\n" +
+        "    const char *mode = getenv(\"USH_PRELOAD_IDENTITY\");\n" +
+        "    if (!mode || strcmp(mode, \"host\") != 0) return 0;\n" +
+        "\n" +
+        "    static uid_t host_uid = -1;\n" +
+        "    if (host_uid == (uid_t)-1) {\n" +
+        "        const char *s = getenv(\"USH_HOST_UID\");\n" +
+        "        if (s) host_uid = atoi(s);\n" +
+        "        else host_uid = 0;\n" +
+        "    }\n" +
+        "    return host_uid;\n" +
+        "}\n" +
+        "\n" +
+        "static gid_t get_host_gid() {\n" +
+        "    const char *mode = getenv(\"USH_PRELOAD_IDENTITY\");\n" +
+        "    if (!mode || strcmp(mode, \"host\") != 0) return 0;\n" +
+        "\n" +
+        "    static gid_t host_gid = -1;\n" +
+        "    if (host_gid == (gid_t)-1) {\n" +
+        "        const char *s = getenv(\"USH_HOST_GID\");\n" +
+        "        if (s) host_gid = atoi(s);\n" +
+        "        else host_gid = 0;\n" +
+        "    }\n" +
+        "    return host_gid;\n" +
+        "}\n" +
+        "\n" +
+        "/*\n" +
+        " * Identity shims - only active when USH_PRELOAD_IDENTITY=host, where they make" +
+        "\n" +
+        " * the process believe it's running as the host user instead of root (UID 0)\n"
+}
+
+fn shimPart2() String {
+    " * inside the single-UID secure namespace, so Electron/Chromium use their\n" +
+        " * namespace sandbox instead of the failing setuid one. Otherwise these pass\n" +
+        " * through to the REAL id: the secure guest is genuinely UID 0, and the dev\n" +
+        " * (dsh) guest is genuinely the user's real UID, and lying there would break\n" +
+        " * tools like distrobox that key off the reported id.\n" +
+        " */\n" +
+        "\n" +
+        "static int identity_host(void) {\n" +
+        "    const char *mode = getenv(\"USH_PRELOAD_IDENTITY\");\n" +
+        "    return mode && strcmp(mode, \"host\") == 0;\n" +
+        "}\n" +
+        "\n" +
+        "/*\n" +
+        " * Fake-root gate. When USH_FAKE_ROOT=1, the id getters report uid/gid 0.\n" +
+        " * ush sets this ONLY in the env of the dpkg/apt invocation (runApt), so it\n" +
+        " * reaches dpkg and its maintainer-script children but never the interactive\n" +
+        " * guest or dsh, which keep their real keep-id identity. Maintainer helpers\n" +
+        " * (addgroup/adduser/useradd, the shadow tools) gate on a NUMERIC geteuid()==0\n" +
+        " * check; the guest already holds the namespace capabilities (they come from\n" +
+        " * owning the userns, not from the id number), so clearing the numeric check\n" +
+        " * grants no privilege the guest lacks -- it only stops the check from rejecting" +
+        "\n" +
+        " * an install that is otherwise permitted. Kept independent of identity_host\n" +
+        " * (that gate fakes the HOST uid for Electron sandboxing; opposite direction).\n" +
+        " */\n" +
+        "static int fake_root(void) {\n" +
+        "    const char *m = getenv(\"USH_FAKE_ROOT\");\n" +
+        "    return m && strcmp(m, \"1\") == 0;\n" +
+        "}\n" +
+        "\n" +
+        "uid_t getuid(void) {\n" +
+        "    if (fake_root()) return 0;\n" +
+        "    return identity_host() ? get_host_uid() : (uid_t)syscall(SYS_getuid);\n" +
+        "}\n" +
+        "\n" +
+        "uid_t geteuid(void) {\n" +
+        "    if (fake_root()) return 0;\n" +
+        "    return identity_host() ? get_host_uid() : (uid_t)syscall(SYS_geteuid);\n" +
+        "}\n" +
+        "\n" +
+        "gid_t getgid(void) {\n"
+}
+
+fn shimPart3() String {
+    "    if (fake_root()) return 0;\n" +
+        "    return identity_host() ? get_host_gid() : (gid_t)syscall(SYS_getgid);\n" +
+        "}\n" +
+        "\n" +
+        "gid_t getegid(void) {\n" +
+        "    if (fake_root()) return 0;\n" +
+        "    return identity_host() ? get_host_gid() : (gid_t)syscall(SYS_getegid);\n" +
+        "}\n" +
+        "\n" +
+        "int getresuid(uid_t *ruid, uid_t *euid, uid_t *suid) {\n" +
+        "    if (fake_root()) {\n" +
+        "        if (ruid) *ruid = 0;\n" +
+        "        if (euid) *euid = 0;\n" +
+        "        if (suid) *suid = 0;\n" +
+        "        return 0;\n" +
+        "    }\n" +
+        "    if (!identity_host()) return syscall(SYS_getresuid, ruid, euid, suid);\n" +
+        "    uid_t h = get_host_uid();\n" +
+        "    if (ruid) *ruid = h;\n" +
+        "    if (euid) *euid = h;\n" +
+        "    if (suid) *suid = h;\n" +
+        "    return 0;\n" +
+        "}\n" +
+        "\n" +
+        "int getresgid(gid_t *rgid, gid_t *egid, gid_t *sgid) {\n" +
+        "    if (fake_root()) {\n" +
+        "        if (rgid) *rgid = 0;\n" +
+        "        if (egid) *egid = 0;\n" +
+        "        if (sgid) *sgid = 0;\n" +
+        "        return 0;\n" +
+        "    }\n" +
+        "    if (!identity_host()) return syscall(SYS_getresgid, rgid, egid, sgid);\n" +
+        "    gid_t h = get_host_gid();\n" +
+        "    if (rgid) *rgid = h;\n" +
+        "    if (egid) *egid = h;\n" +
+        "    if (sgid) *sgid = h;\n" +
+        "    return 0;\n" +
+        "}\n" +
+        "\n" +
+        "/*\n"
+}
+
+fn shimPart4() String {
+    " * stat family: keep the faked identity consistent. When USH_PRELOAD_IDENTITY\n" +
+        " * is \"host\", getuid()/geteuid() report the host UID, but every file in the\n" +
+        " * single-UID guest namespace is really owned by UID 0. Apps that verify a path" +
+        "\n" +
+        " * is owned by their own UID (tmpdir/config security checks, which Node and Bun" +
+        "\n" +
+        " * do and otherwise refuse to start) would see owner 0 != euid. We\n" +
+        " * rewrite the reported owner of UID-0 files to the host UID so that getuid()\n" +
+        " * equals st_uid again. When IDENTITY is not \"host\" (pkg/dpkg mode)\n" +
+        " * get_host_uid() returns 0 and these wrappers are pure pass-through, so apt and" +
+        "\n" +
+        " * dpkg still observe the real on-disk owners.\n" +
+        " */\n" +
+        "\n" +
+        "static void remap_owner(uid_t *uid, gid_t *gid) {\n" +
+        "    uid_t h = get_host_uid();\n" +
+        "    gid_t hg = get_host_gid();\n" +
+        "    if (h != 0 && uid && *uid == 0) *uid = h;\n" +
+        "    if (hg != 0 && gid && *gid == 0) *gid = hg;\n" +
+        "}\n" +
+        "\n" +
+        "static void remap_stat(struct stat *st) {\n" +
+        "    if (st) remap_owner(&st->st_uid, &st->st_gid);\n" +
+        "}\n" +
+        "\n" +
+        "int stat(const char *path, struct stat *buf) {\n" +
+        "    int (*real)(const char *, struct stat *) = dlsym(RTLD_NEXT, \"stat\");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(path, buf);\n" +
+        "    if (r == 0) remap_stat(buf);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int lstat(const char *path, struct stat *buf) {\n" +
+        "    int (*real)(const char *, struct stat *) = dlsym(RTLD_NEXT, \"lstat\");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(path, buf);\n" +
+        "    if (r == 0) remap_stat(buf);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int fstat(int fd, struct stat *buf) {\n" +
+        "    int (*real)(int, struct stat *) = dlsym(RTLD_NEXT, \"fstat\");\n"
+}
+
+fn shimPart5() String {
+    "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(fd, buf);\n" +
+        "    if (r == 0) remap_stat(buf);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int fstatat(int dirfd, const char *path, struct stat *buf, int flags) {\n" +
+        "    int (*real)(int, const char *, struct stat *, int) = dlsym(RTLD_NEXT, \"fsta" +
+        "tat\");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(dirfd, path, buf, flags);\n" +
+        "    if (r == 0) remap_stat(buf);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "#ifdef STATX_TYPE\n" +
+        "int statx(int dirfd, const char *path, int flags, unsigned int mask, struct stat" +
+        "x *buf) {\n" +
+        "    int (*real)(int, const char *, int, unsigned int, struct statx *) = dlsym(RT" +
+        "LD_NEXT, \"statx\");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(dirfd, path, flags, mask, buf);\n" +
+        "    if (r == 0 && buf) {\n" +
+        "        uid_t u = buf->stx_uid; gid_t g = buf->stx_gid;\n" +
+        "        remap_owner(&u, &g);\n" +
+        "        buf->stx_uid = u; buf->stx_gid = g;\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "#endif\n" +
+        "\n" +
+        "#ifdef __GLIBC__\n" +
+        "/*\n" +
+        " * glibc large-file and legacy versioned stat entry points. Apps built with\n" +
+        " * _FILE_OFFSET_BITS=64 (and anything compiled against glibc < 2.33) reach the\n" +
+        " * kernel through these symbols rather than the bare names above, so they need\n" +
+        " * the same remap to stay consistent.\n" +
+        " */\n" +
+        "int stat64(const char *path, struct stat64 *buf) {\n" +
+        "    int (*real)(const char *, struct stat64 *) = dlsym(RTLD_NEXT, \"stat64\");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(path, buf);\n" +
+        "    if (r == 0 && buf) remap_owner(&buf->st_uid, &buf->st_gid);\n"
+}
+
+fn shimPart6() String {
+    "    return r;\n" +
+        "}\n" +
+        "int lstat64(const char *path, struct stat64 *buf) {\n" +
+        "    int (*real)(const char *, struct stat64 *) = dlsym(RTLD_NEXT, \"lstat64\");" +
+        "\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(path, buf);\n" +
+        "    if (r == 0 && buf) remap_owner(&buf->st_uid, &buf->st_gid);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "int fstat64(int fd, struct stat64 *buf) {\n" +
+        "    int (*real)(int, struct stat64 *) = dlsym(RTLD_NEXT, \"fstat64\");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(fd, buf);\n" +
+        "    if (r == 0 && buf) remap_owner(&buf->st_uid, &buf->st_gid);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "int fstatat64(int dirfd, const char *path, struct stat64 *buf, int flags) {\n" +
+        "    int (*real)(int, const char *, struct stat64 *, int) = dlsym(RTLD_NEXT, \"fs" +
+        "tatat64\");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(dirfd, path, buf, flags);\n" +
+        "    if (r == 0 && buf) remap_owner(&buf->st_uid, &buf->st_gid);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int __xstat(int ver, const char *path, struct stat *buf) {\n" +
+        "    int (*real)(int, const char *, struct stat *) = dlsym(RTLD_NEXT, \"__xstat\"" +
+        ");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(ver, path, buf);\n" +
+        "    if (r == 0) remap_stat(buf);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "int __lxstat(int ver, const char *path, struct stat *buf) {\n" +
+        "    int (*real)(int, const char *, struct stat *) = dlsym(RTLD_NEXT, \"__lxstat" +
+        "\");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(ver, path, buf);\n" +
+        "    if (r == 0) remap_stat(buf);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "int __fxstat(int ver, int fd, struct stat *buf) {\n" +
+        "    int (*real)(int, int, struct stat *) = dlsym(RTLD_NEXT, \"__fxstat\");\n"
+}
+
+fn shimPart7() String {
+    "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(ver, fd, buf);\n" +
+        "    if (r == 0) remap_stat(buf);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "int __fxstatat(int ver, int dirfd, const char *path, struct stat *buf, int flags" +
+        ") {\n" +
+        "    int (*real)(int, int, const char *, struct stat *, int) = dlsym(RTLD_NEXT, " +
+        "\"__fxstatat\");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(ver, dirfd, path, buf, flags);\n" +
+        "    if (r == 0) remap_stat(buf);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "int __xstat64(int ver, const char *path, struct stat64 *buf) {\n" +
+        "    int (*real)(int, const char *, struct stat64 *) = dlsym(RTLD_NEXT, \"__xstat" +
+        "64\");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(ver, path, buf);\n" +
+        "    if (r == 0 && buf) remap_owner(&buf->st_uid, &buf->st_gid);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "int __lxstat64(int ver, const char *path, struct stat64 *buf) {\n" +
+        "    int (*real)(int, const char *, struct stat64 *) = dlsym(RTLD_NEXT, \"__lxsta" +
+        "t64\");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(ver, path, buf);\n" +
+        "    if (r == 0 && buf) remap_owner(&buf->st_uid, &buf->st_gid);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "int __fxstat64(int ver, int fd, struct stat64 *buf) {\n" +
+        "    int (*real)(int, int, struct stat64 *) = dlsym(RTLD_NEXT, \"__fxstat64\");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(ver, fd, buf);\n" +
+        "    if (r == 0 && buf) remap_owner(&buf->st_uid, &buf->st_gid);\n" +
+        "    return r;\n" +
+        "}\n" +
+        "int __fxstatat64(int ver, int dirfd, const char *path, struct stat64 *buf, int f" +
+        "lags) {\n" +
+        "    int (*real)(int, int, const char *, struct stat64 *, int) = dlsym(RTLD_NEXT," +
+        " \"__fxstatat64\");\n" +
+        "    if (!real) { errno = ENOSYS; return -1; }\n" +
+        "    int r = real(ver, dirfd, path, buf, flags);\n" +
+        "    if (r == 0 && buf) remap_owner(&buf->st_uid, &buf->st_gid);\n" +
+        "    return r;\n" +
+        "}\n"
+}
+
+fn shimPart8() String {
+    "#endif /* __GLIBC__ */\n" +
+        "\n" +
+        "/*\n" +
+        " * chown family (unmapped GIDs in user namespace cause EINVAL/EPERM).\n" +
+        " * dpkg calls these when unpacking .deb archives.\n" +
+        " */\n" +
+        "\n" +
+        "typedef int (*chown_fn)(const char *, uid_t, gid_t);\n" +
+        "typedef int (*lchown_fn)(const char *, uid_t, gid_t);\n" +
+        "typedef int (*fchown_fn)(int, uid_t, gid_t);\n" +
+        "typedef int (*fchownat_fn)(int, const char *, uid_t, gid_t, int);\n" +
+        "\n" +
+        "int chown(const char *path, uid_t owner, gid_t group) {\n" +
+        "    chown_fn real = (chown_fn)dlsym(RTLD_NEXT, \"chown\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(path, owner, group);\n" +
+        "    if (r == -1 && is_ro_error(errno)) return 0;\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int lchown(const char *path, uid_t owner, gid_t group) {\n" +
+        "    lchown_fn real = (lchown_fn)dlsym(RTLD_NEXT, \"lchown\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(path, owner, group);\n" +
+        "    if (r == -1 && is_ro_error(errno)) return 0;\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int fchown(int fd, uid_t owner, gid_t group) {\n" +
+        "    fchown_fn real = (fchown_fn)dlsym(RTLD_NEXT, \"fchown\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(fd, owner, group);\n" +
+        "    if (r == -1 && is_ro_error(errno)) return 0;\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int fchownat(int dirfd, const char *path, uid_t owner, gid_t group, int flags) {" +
+        "\n" +
+        "    fchownat_fn real = (fchownat_fn)dlsym(RTLD_NEXT, \"fchownat\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(dirfd, path, owner, group, flags);\n"
+}
+
+fn shimPart9() String {
+    "    if (r == -1 && is_ro_error(errno)) return 0;\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "/*\n" +
+        " * chmod family, maintainer scripts chmod on RO bind mounts.\n" +
+        " * Also fails in user namespace for unmapped UIDs.\n" +
+        " */\n" +
+        "\n" +
+        "typedef int (*chmod_fn)(const char *, mode_t);\n" +
+        "typedef int (*fchmod_fn)(int, mode_t);\n" +
+        "typedef int (*fchmodat_fn)(int, const char *, mode_t, int);\n" +
+        "\n" +
+        "int chmod(const char *path, mode_t mode) {\n" +
+        "    chmod_fn real = (chmod_fn)dlsym(RTLD_NEXT, \"chmod\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(path, mode);\n" +
+        "    if (r == -1 && is_ro_error(errno)) return 0;\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int fchmod(int fd, mode_t mode) {\n" +
+        "    fchmod_fn real = (fchmod_fn)dlsym(RTLD_NEXT, \"fchmod\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(fd, mode);\n" +
+        "    if (r == -1 && is_ro_error(errno)) return 0;\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int fchmodat(int dirfd, const char *path, mode_t mode, int flags) {\n" +
+        "    fchmodat_fn real = (fchmodat_fn)dlsym(RTLD_NEXT, \"fchmodat\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(dirfd, path, mode, flags);\n" +
+        "    if (r == -1 && is_ro_error(errno)) return 0;\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "/*\n" +
+        " * unlink family, maintainer scripts try to remove files from RO /usr/bin\n" +
+        " * during update-alternatives, fontconfig, ca-certificates, etc.\n"
+}
+
+fn shimPart10() String {
+    " */\n" +
+        "\n" +
+        "typedef int (*unlink_fn)(const char *);\n" +
+        "typedef int (*unlinkat_fn)(int, const char *, int);\n" +
+        "typedef int (*rmdir_fn)(const char *);\n" +
+        "\n" +
+        "int unlink(const char *path) {\n" +
+        "    unlink_fn real = (unlink_fn)dlsym(RTLD_NEXT, \"unlink\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(path);\n" +
+        "    if (r == -1 && is_ro_error(errno)) {\n" +
+        "        char *rp = redirect_path(path);\n" +
+        "        if (rp) {\n" +
+        "            r = real(rp);\n" +
+        "            int saved = errno;\n" +
+        "            free(rp);\n" +
+        "            if (r == 0 || saved == ENOENT) return 0;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "        return 0;\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int unlinkat(int dirfd, const char *path, int flags) {\n" +
+        "    unlinkat_fn real = (unlinkat_fn)dlsym(RTLD_NEXT, \"unlinkat\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(dirfd, path, flags);\n" +
+        "    if (r == -1 && is_ro_error(errno)) {\n" +
+        "        char *rp = redirect_path(path);\n" +
+        "        if (rp) {\n" +
+        "            r = real(AT_FDCWD, rp, flags);\n" +
+        "            int saved = errno;\n" +
+        "            free(rp);\n" +
+        "            if (r == 0 || saved == ENOENT) return 0;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "        return 0;\n" +
+        "    }\n" +
+        "    return r;\n"
+}
+
+fn shimPart11() String {
+    "}\n" +
+        "\n" +
+        "int rmdir(const char *path) {\n" +
+        "    rmdir_fn real = (rmdir_fn)dlsym(RTLD_NEXT, \"rmdir\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(path);\n" +
+        "    if (r == -1 && is_ro_error(errno)) return 0;\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "/*\n" +
+        " * symlink / link, maintainer scripts create symlinks in RO /usr/bin\n" +
+        " * (update-alternatives, xdg-utils postinst, etc.)\n" +
+        " */\n" +
+        "\n" +
+        "typedef int (*symlink_fn)(const char *, const char *);\n" +
+        "typedef int (*symlinkat_fn)(const char *, int, const char *);\n" +
+        "typedef int (*link_fn)(const char *, const char *);\n" +
+        "typedef int (*linkat_fn)(int, const char *, int, const char *, int);\n" +
+        "\n" +
+        "int symlink(const char *target, const char *linkpath) {\n" +
+        "    symlink_fn real = (symlink_fn)dlsym(RTLD_NEXT, \"symlink\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(target, linkpath);\n" +
+        "    if (r == -1 && is_ro_error(errno)) {\n" +
+        "        char *rp = redirect_path(linkpath);\n" +
+        "        if (rp) {\n" +
+        "            char *rt = redirect_path(target);\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = real(rt ? rt : target, rp);\n" +
+        "            int saved = errno;\n" +
+        "            if (r == -1 && saved == EEXIST) {\n" +
+        "                unlink_fn ureal = (unlink_fn)dlsym(RTLD_NEXT, \"unlink\");\n" +
+        "                if (ureal) {\n" +
+        "                    ureal(rp);\n" +
+        "                    r = real(rt ? rt : target, rp);\n" +
+        "                    saved = errno;\n" +
+        "                }\n" +
+        "            }\n" +
+        "            if (rt) free(rt);\n"
+}
+
+fn shimPart12() String {
+    "            free(rp);\n" +
+        "            if (r == 0 || saved == EEXIST) return 0;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "        return 0;\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int symlinkat(const char *target, int dirfd, const char *linkpath) {\n" +
+        "    symlinkat_fn real = (symlinkat_fn)dlsym(RTLD_NEXT, \"symlinkat\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(target, dirfd, linkpath);\n" +
+        "    if (r == -1 && is_ro_error(errno)) {\n" +
+        "        char *rp = redirect_path(linkpath);\n" +
+        "        if (rp) {\n" +
+        "            char *rt = redirect_path(target);\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = real(rt ? rt : target, AT_FDCWD, rp);\n" +
+        "            int saved = errno;\n" +
+        "            if (r == -1 && saved == EEXIST) {\n" +
+        "                unlink_fn ureal = (unlink_fn)dlsym(RTLD_NEXT, \"unlink\");\n" +
+        "                if (ureal) {\n" +
+        "                    ureal(rp);\n" +
+        "                    r = real(rt ? rt : target, AT_FDCWD, rp);\n" +
+        "                    saved = errno;\n" +
+        "                }\n" +
+        "            }\n" +
+        "            if (rt) free(rt);\n" +
+        "            free(rp);\n" +
+        "            if (r == 0 || saved == EEXIST) return 0;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "        return 0;\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int link(const char *oldpath, const char *newpath) {\n" +
+        "    link_fn real = (link_fn)dlsym(RTLD_NEXT, \"link\");\n"
+}
+
+fn shimPart13() String {
+    "    if (!real) return -1;\n" +
+        "    int r = real(oldpath, newpath);\n" +
+        "    if (r == -1 && is_ro_error(errno)) {\n" +
+        "        char *rp = redirect_path(newpath);\n" +
+        "        if (rp) {\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = real(oldpath, rp);\n" +
+        "            int saved = errno;\n" +
+        "            free(rp);\n" +
+        "            if (r == 0 || saved == EEXIST) return 0;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "        return 0;\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath," +
+        " int flags) {\n" +
+        "    linkat_fn real = (linkat_fn)dlsym(RTLD_NEXT, \"linkat\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(olddirfd, oldpath, newdirfd, newpath, flags);\n" +
+        "    if (r == -1 && is_ro_error(errno)) {\n" +
+        "        char *rp = redirect_path(newpath);\n" +
+        "        if (rp) {\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = real(olddirfd, oldpath, AT_FDCWD, rp, flags);\n" +
+        "            int saved = errno;\n" +
+        "            free(rp);\n" +
+        "            if (r == 0 || saved == EEXIST) return 0;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "        return 0;\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "/*\n" +
+        " * rename, cross-filesystem or RO source fails with EXDEV/EROFS/EPERM.\n" +
+        " * update-alternatives, fontconfig, etc. try this.\n" +
+        " */\n"
+}
+
+fn shimPart14() String {
+    "\n" +
+        "typedef int (*rename_fn)(const char *, const char *);\n" +
+        "typedef int (*renameat_fn)(int, const char *, int, const char *);\n" +
+        "typedef int (*renameat2_fn)(int, const char *, int, const char *, unsigned int);" +
+        "\n" +
+        "\n" +
+        "int rename(const char *oldpath, const char *newpath) {\n" +
+        "    rename_fn real = (rename_fn)dlsym(RTLD_NEXT, \"rename\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(oldpath, newpath);\n" +
+        "    if (r == -1 && (is_ro_error(errno) || errno == EXDEV)) {\n" +
+        "        char *ro = redirect_path(oldpath);\n" +
+        "        char *rp = redirect_path(newpath);\n" +
+        "        if (ro || rp) {\n" +
+        "            const char *src = ro ? ro : oldpath;\n" +
+        "            const char *dst = rp ? rp : newpath;\n" +
+        "            if (rp) ensure_parent_dirs(rp);\n" +
+        "            r = real(src, dst);\n" +
+        "            int saved = errno;\n" +
+        "            if (ro) free(ro);\n" +
+        "            if (rp) free(rp);\n" +
+        "            if (r == 0) return 0;\n" +
+        "            errno = saved;\n" +
+        "        } else if (rp) {\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = real(oldpath, rp);\n" +
+        "            int saved = errno;\n" +
+        "            free(rp);\n" +
+        "            if (r == 0) return 0;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "        return 0;\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpat" +
+        "h) {\n" +
+        "    renameat_fn real = (renameat_fn)dlsym(RTLD_NEXT, \"renameat\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(olddirfd, oldpath, newdirfd, newpath);\n" +
+        "    if (r == -1 && (is_ro_error(errno) || errno == EXDEV)) {\n"
+}
+
+fn shimPart15() String {
+    "        char *ro = redirect_path(oldpath);\n" +
+        "        char *rp = redirect_path(newpath);\n" +
+        "        if (ro || rp) {\n" +
+        "            const char *src = ro ? ro : oldpath;\n" +
+        "            const char *dst = rp ? rp : newpath;\n" +
+        "            if (rp) ensure_parent_dirs(rp);\n" +
+        "            r = real(ro ? AT_FDCWD : olddirfd, src, rp ? AT_FDCWD : newdirfd, ds" +
+        "t);\n" +
+        "            int saved = errno;\n" +
+        "            if (ro) free(ro);\n" +
+        "            if (rp) free(rp);\n" +
+        "            if (r == 0) return 0;\n" +
+        "            errno = saved;\n" +
+        "        } else if (rp) {\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = real(olddirfd, oldpath, AT_FDCWD, rp);\n" +
+        "            int saved = errno;\n" +
+        "            free(rp);\n" +
+        "            if (r == 0) return 0;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "        return 0;\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int renameat2(int olddirfd, const char *oldpath, int newdirfd, const char *newpa" +
+        "th, unsigned int flags) {\n" +
+        "    renameat2_fn real = (renameat2_fn)dlsym(RTLD_NEXT, \"renameat2\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(olddirfd, oldpath, newdirfd, newpath, flags);\n" +
+        "    if (r == -1 && (is_ro_error(errno) || errno == EXDEV)) {\n" +
+        "        char *ro = redirect_path(oldpath);\n" +
+        "        char *rp = redirect_path(newpath);\n" +
+        "        if (ro || rp) {\n" +
+        "            const char *src = ro ? ro : oldpath;\n" +
+        "            const char *dst = rp ? rp : newpath;\n" +
+        "            if (rp) ensure_parent_dirs(rp);\n" +
+        "            r = real(ro ? AT_FDCWD : olddirfd, src, rp ? AT_FDCWD : newdirfd, ds" +
+        "t, flags);\n" +
+        "            int saved = errno;\n" +
+        "            if (ro) free(ro);\n" +
+        "            if (rp) free(rp);\n"
+}
+
+fn shimPart16() String {
+    "            if (r == 0) return 0;\n" +
+        "            errno = saved;\n" +
+        "        } else if (rp) {\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = real(olddirfd, oldpath, AT_FDCWD, rp, flags);\n" +
+        "            int saved = errno;\n" +
+        "            free(rp);\n" +
+        "            if (r == 0) return 0;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "        return 0;\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "/*\n" +
+        " * mkdir / mkdirat, some postinst scripts mkdir in RO paths.\n" +
+        " */\n" +
+        "\n" +
+        "typedef int (*mkdir_fn)(const char *, mode_t);\n" +
+        "typedef int (*mkdirat_fn)(int, const char *, mode_t);\n" +
+        "\n" +
+        "int mkdir(const char *path, mode_t mode) {\n" +
+        "    mkdir_fn real = (mkdir_fn)dlsym(RTLD_NEXT, \"mkdir\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(path, mode);\n" +
+        "    if (r == -1 && is_ro_error(errno)) {\n" +
+        "        char *rp = redirect_path(path);\n" +
+        "        if (rp) {\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = real(rp, mode);\n" +
+        "            int saved = errno;\n" +
+        "            free(rp);\n" +
+        "            if (r == 0 || saved == EEXIST) return 0;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "        return 0;\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n"
+}
+
+fn shimPart17() String {
+    "\n" +
+        "int mkdirat(int dirfd, const char *path, mode_t mode) {\n" +
+        "    mkdirat_fn real = (mkdirat_fn)dlsym(RTLD_NEXT, \"mkdirat\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(dirfd, path, mode);\n" +
+        "    if (r == -1 && is_ro_error(errno)) {\n" +
+        "        char *rp = redirect_path(path);\n" +
+        "        if (rp) {\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = real(AT_FDCWD, rp, mode);\n" +
+        "            int saved = errno;\n" +
+        "            free(rp);\n" +
+        "            if (r == 0 || saved == EEXIST) return 0;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "        return 0;\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "/*\n" +
+        " * creat, open with O_CREAT|O_WRONLY|O_TRUNC on RO path.\n" +
+        " */\n" +
+        "\n" +
+        "typedef int (*creat_fn)(const char *, mode_t);\n" +
+        "\n" +
+        "int creat(const char *path, mode_t mode) {\n" +
+        "    creat_fn real = (creat_fn)dlsym(RTLD_NEXT, \"creat\");\n" +
+        "    if (!real) return -1;\n" +
+        "    int r = real(path, mode);\n" +
+        "    if (r == -1 && is_ro_error(errno)) {\n" +
+        "        char *rp = redirect_path(path);\n" +
+        "        if (rp) {\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = real(rp, mode);\n" +
+        "            int saved = errno;\n" +
+        "            free(rp);\n" +
+        "            if (r != -1) return r;\n" +
+        "            errno = saved;\n" +
+        "        }\n"
+}
+
+fn shimPart18() String {
+    "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "typedef int (*open_fn)(const char *, int, ...);\n" +
+        "typedef int (*openat_fn)(int, const char *, int, ...);\n" +
+        "\n" +
+        "int open(const char *path, int flags, ...) {\n" +
+        "    mode_t mode = 0;\n" +
+        "    if (flags & O_CREAT) {\n" +
+        "        va_list ap;\n" +
+        "        va_start(ap, flags);\n" +
+        "        mode = va_arg(ap, mode_t);\n" +
+        "        va_end(ap);\n" +
+        "    }\n" +
+        "\n" +
+        "    open_fn real = (open_fn)dlsym(RTLD_NEXT, \"open\");\n" +
+        "    if (!real) return -1;\n" +
+        "\n" +
+        "    int r = (flags & O_CREAT) ? real(path, flags, mode) : real(path, flags);\n" +
+        "    if (r == -1 && is_write_flags(flags) && is_ro_error(errno)) {\n" +
+        "        char *rp = redirect_path(path);\n" +
+        "        if (rp) {\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = (flags & O_CREAT) ? real(rp, flags, mode) : real(rp, flags);\n" +
+        "            int saved = errno;\n" +
+        "            free(rp);\n" +
+        "            if (r != -1) return r;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int open64(const char *path, int flags, ...) {\n" +
+        "    mode_t mode = 0;\n" +
+        "    if (flags & O_CREAT) {\n" +
+        "        va_list ap;\n" +
+        "        va_start(ap, flags);\n" +
+        "        mode = va_arg(ap, mode_t);\n"
+}
+
+fn shimPart19() String {
+    "        va_end(ap);\n" +
+        "    }\n" +
+        "\n" +
+        "    open_fn real = (open_fn)dlsym(RTLD_NEXT, \"open64\");\n" +
+        "    if (!real) return open(path, flags, mode);\n" +
+        "\n" +
+        "    int r = (flags & O_CREAT) ? real(path, flags, mode) : real(path, flags);\n" +
+        "    if (r == -1 && is_write_flags(flags) && is_ro_error(errno)) {\n" +
+        "        char *rp = redirect_path(path);\n" +
+        "        if (rp) {\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = (flags & O_CREAT) ? real(rp, flags, mode) : real(rp, flags);\n" +
+        "            int saved = errno;\n" +
+        "            free(rp);\n" +
+        "            if (r != -1) return r;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int openat(int dirfd, const char *path, int flags, ...) {\n" +
+        "    mode_t mode = 0;\n" +
+        "    if (flags & O_CREAT) {\n" +
+        "        va_list ap;\n" +
+        "        va_start(ap, flags);\n" +
+        "        mode = va_arg(ap, mode_t);\n" +
+        "        va_end(ap);\n" +
+        "    }\n" +
+        "\n" +
+        "    openat_fn real = (openat_fn)dlsym(RTLD_NEXT, \"openat\");\n" +
+        "    if (!real) return -1;\n" +
+        "\n" +
+        "    int r = (flags & O_CREAT) ? real(dirfd, path, flags, mode) : real(dirfd, pat" +
+        "h, flags);\n" +
+        "    if (r == -1 && is_write_flags(flags) && is_ro_error(errno)) {\n" +
+        "        char *rp = redirect_path(path);\n" +
+        "        if (rp) {\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = (flags & O_CREAT) ? real(AT_FDCWD, rp, flags, mode) : real(AT_FD" +
+        "CWD, rp, flags);\n" +
+        "            int saved = errno;\n"
+}
+
+fn shimPart20() String {
+    "            free(rp);\n" +
+        "            if (r != -1) return r;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n" +
+        "\n" +
+        "int openat64(int dirfd, const char *path, int flags, ...) {\n" +
+        "    mode_t mode = 0;\n" +
+        "    if (flags & O_CREAT) {\n" +
+        "        va_list ap;\n" +
+        "        va_start(ap, flags);\n" +
+        "        mode = va_arg(ap, mode_t);\n" +
+        "        va_end(ap);\n" +
+        "    }\n" +
+        "\n" +
+        "    openat_fn real = (openat_fn)dlsym(RTLD_NEXT, \"openat64\");\n" +
+        "    if (!real) return openat(dirfd, path, flags, mode);\n" +
+        "\n" +
+        "    int r = (flags & O_CREAT) ? real(dirfd, path, flags, mode) : real(dirfd, pat" +
+        "h, flags);\n" +
+        "    if (r == -1 && is_write_flags(flags) && is_ro_error(errno)) {\n" +
+        "        char *rp = redirect_path(path);\n" +
+        "        if (rp) {\n" +
+        "            ensure_parent_dirs(rp);\n" +
+        "            r = (flags & O_CREAT) ? real(AT_FDCWD, rp, flags, mode) : real(AT_FD" +
+        "CWD, rp, flags);\n" +
+        "            int saved = errno;\n" +
+        "            free(rp);\n" +
+        "            if (r != -1) return r;\n" +
+        "            errno = saved;\n" +
+        "        }\n" +
+        "    }\n" +
+        "    return r;\n" +
+        "}\n"
+}

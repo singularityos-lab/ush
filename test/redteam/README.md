@@ -6,7 +6,7 @@ attempts) can be replayed and asserted without a human at a GUI dialog.
 
 It has two parts:
 
-1. **Broker AUTO mode** (`internal/broker/auto.go`). When the broker process is
+1. **Broker AUTO mode** (`ush-broker/src/auto.fn`). When the broker process is
    started with `USH_BROKER_AUTO` set, it skips every GUI/terminal dialog and
    decides from a default verdict plus an optional ordered rules file, recording
    every decision to a JSONL log. This is the "accept permissions outside the

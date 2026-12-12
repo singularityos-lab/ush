@@ -1,0 +1,133 @@
+package ush.core
+
+import linux
+import std.format
+import std.text
+import texts
+
+fn guardChildVariable() String {
+    "USH_GUARD_CHILD"
+}
+
+fn guardSocketVariable() String {
+    "USH_GUARD_SOCK"
+}
+
+// Tells whether this process is the half of `ush --guard` that becomes the
+// guarded program.
+fn IsGuardChild() bool {
+    Variable(guardChildVariable()) == "1"
+}
+
+// Runs a program on the host under the deletion guard only, as
+// `ush --guard -- PROGRAM [ARGS...]`. The program is not sandboxed, but mass
+// deletions in the user's files pause for confirmation and the home and
+// personal folders cannot be removed. Interrupts and job-control signals are
+// left to the program; hangups and terminations are passed on to it.
+fn RunGuard(arguments texts.List) i32 {
+    var program = texts.NewList()
+    var index = 0
+    if arguments.Len() > 0 && arguments.At(0) == "--" {
+        index = 1
+    }
+    while index < arguments.Len() {
+        program.Append(text.Copy(arguments.At(index)))
+        index += 1
+    }
+    if program.Len() == 0 {
+        Complain("usage: ush --guard -- PROGRAM [ARGS...]\n")
+        return 2
+    }
+    const self = linux.ReadLink("/proc/self/exe") else error {
+        Complain("ush: " + linux.Describe(error) + "\n")
+        return 1
+    }
+    const session = "guard-" + format.U32(linux.Process())
+    const socket = NotifySocketPath(RuntimeDirectory(), session)
+    const listening = ListenForGuest(socket) else reason {
+        Complain("ush: " + reason + "\n")
+        return 1
+    }
+    linux.IgnoreSignal(2)
+    linux.IgnoreSignal(3)
+    linux.IgnoreSignal(20)
+    linux.IgnoreSignal(21)
+    linux.IgnoreSignal(22)
+    const signals = match linux.WatchSignals("1 15") {
+        Ok(found): found
+        Err(error): -1
+    }
+    var vector = texts.NewList()
+    vector.Append(text.Copy(linux.InvokedAs()))
+    index = 0
+    while index < program.Len() {
+        vector.Append(text.Copy(program.At(index)))
+        index += 1
+    }
+    var child = linux.NewProgram(self, ArgumentVector(vector))
+    child.Environment = linux.Environment() + guardChildVariable() + "=1\0" +
+        guardSocketVariable() + "=" + socket + "\0"
+    child.Input = 0
+    child.Output = 1
+    child.Error = 2
+    const process = linux.Start(child) else error {
+        linux.CloseDescriptor(listening)
+        discard linux.RemovePath(socket)
+        Complain("ush: " + linux.Describe(error) + "\n")
+        return 1
+    }
+    const settings = SupervisorSettings {
+        Developer = false
+        Isolated = false
+        Simple = true
+        Home = Variable("HOME")
+        Session = "host-shell"
+        Shell = process
+        Shares = texts.NewList()
+        Trusted = texts.NewList()
+    }
+    const ended = SuperviseUntilExit(listening, socket, settings, process, signals) else {
+        return 1
+    }
+    if ended.Signal != 0 return 128 + ended.Signal
+    ended.Code
+}
+
+// Runs as the guarded half of `ush --guard`: enters the deletion guard, then
+// becomes the program named first in arguments, found through PATH. When the
+// guard cannot start the program still runs, with a warning that it is
+// unprotected.
+fn RunGuardChild(arguments texts.List) i32 {
+    if arguments.Len() == 0 return 2
+    const failed = EnterDeleteGuard(Variable(guardSocketVariable()))
+    if failed != "" {
+        Complain(escape() + "[1;31mush: the deletion guard could not start (" + failed +
+            "); this shell is unprotected" + escape() + "[0m\n")
+    }
+    const path = linux.FindProgram(arguments.At(0))
+    if path == "" {
+        Complain("ush: " + arguments.At(0) + ": executable not found\n")
+        return 127
+    }
+    const environment = GuardedEnvironment(linux.Environment())
+    const error = linux.ExecuteWith(path, ArgumentVector(arguments), environment)
+    Complain("ush: exec " + path + ": " + linux.Describe(error) + "\n")
+    126
+}
+
+// Returns environment, NUL-separated entries, without the variables that
+// carry a guard run to its child.
+fn GuardedEnvironment(environment String) String {
+    const entries = texts.Split(environment, 0)
+    var kept = ""
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        if entry == "" continue
+        if text.StartsWith(entry, guardChildVariable() + "=") continue
+        if text.StartsWith(entry, guardSocketVariable() + "=") continue
+        kept = kept + entry + "\0"
+    }
+    kept
+}

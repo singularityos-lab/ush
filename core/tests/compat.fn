@@ -1,0 +1,71 @@
+package ush.core
+
+import std.text
+import texts
+
+test "maintainer scripts that need the host are recognised" {
+    expect(SystemBusScript("dbus-daemon --system --fork\n"))
+    expect(SystemBusScript("start --system the dbus bridge\n"))
+    expect(!SystemBusScript("dbus-daemon --session\n"))
+    expect(!SystemBusScript("system\ndbus-daemon\n"))
+    expect(HostProcScript("cat /proc/1/status\n"))
+    expect(HostProcScript("for p in /proc/[0-9]*; do :; done\n") == false)
+    expect(HostProcScript("x=/proc/42\n"))
+    expect(HostProcScript("ls /proc\n"))
+    expect(!HostProcScript("cat /etc/proc\nread /proc/sys/x\n"))
+}
+
+test "levels follow what a package needs" {
+    expect(AssessLevel(texts.NewList()) == "FULL")
+    var partial = texts.NewList()
+    partial.Append(ReasonSystemd())
+    partial.Append(ReasonSetuid())
+    expect(AssessLevel(partial) == "PARTIAL")
+    const hints = SuggestWorkarounds(partial)
+    expect(hints.Len() == 2)
+    expect(text.StartsWith(hints.At(0), "Use 'pkg inspect'"))
+    var broken = texts.NewList()
+    broken.Append(ReasonFullProc())
+    broken.Append(ReasonKernelModule())
+    expect(AssessLevel(broken) == "BROKEN")
+}
+
+test "the compat report matches the shell's layout" {
+    const profile = CompatProfile {
+        Package = "hello"
+        Level = "FULL"
+        Reasons = texts.NewList()
+        Workarounds = texts.NewList()
+    }
+    const escape = texts.FromCode(27)
+    expect(
+        CompatReport(profile) ==
+        "\n" + escape + "[1;32m=== Compatibility: hello [FULL]" + escape +
+        "[0m\n\n  No compatibility issues detected.\n"
+    )
+    var reasons = texts.NewList()
+    reasons.Append(ReasonSystemd())
+    const hints = SuggestWorkarounds(reasons)
+    const partial = CompatProfile {
+        Package = "cron"
+        Level = "PARTIAL"
+        Reasons = reasons
+        Workarounds = hints
+    }
+    const report = CompatReport(partial)
+    expect(text.Contains(report, "Issues detected:\n  - assumes system systemd (not --user)\n\n"))
+    expect(text.EndsWith(report, "systemctl --user\n\n"))
+}
+
+test "suite names are padded like the shell" {
+    expect(PadRight("curl", 6) == "curl  ")
+    expect(PadRight("openssh-client-x", 4) == "openssh-client-x")
+    expect(CompatSuite().Len() == 11)
+}
+
+test "sensitive script lines" {
+    expect(SensitiveLine("systemctl daemon-reload"))
+    expect(SensitiveLine("chmod  +s /usr/bin/x"))
+    expect(!SensitiveLine("chmod +x /usr/bin/x"))
+    expect(!SensitiveLine("echo done"))
+}

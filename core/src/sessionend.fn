@@ -1,0 +1,145 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.fs
+import std.io
+import std.json
+import std.text
+import texts
+
+fn RestartFilePath(runtime String, session String) String {
+    runtime + "/ush/restart-" + session
+}
+
+fn DeveloperFilePath(runtime String, session String) String {
+    runtime + "/ush/become-dsh-" + session
+}
+
+fn SessionEndSignal() i32 {
+    10
+}
+
+fn askSessionEnd() bool {
+    const init = parseNumber(Variable("USH_GUEST_INIT"))
+    if init <= 0 return false
+    match linux.Signal(init, SessionEndSignal()) {
+        Ok: true
+        Err(error): false
+    }
+}
+
+fn dropSentinel(path String, content String) String {
+    if !MakeTree(DirName(path), 448) return "cannot create " + DirName(path)
+    match linux.WriteWhole(path, bytes.FromText(content)) {
+        Ok: ""
+        Err(error): linux.Describe(error)
+    }
+}
+
+fn RunRestart() i32 {
+    const sentinel = Variable("USH_RESTART_FILE")
+    if sentinel == "" {
+        Complain("restart: not supported in this session\n")
+        return 1
+    }
+    const dropped = dropSentinel(sentinel, "1\n")
+    if dropped != "" {
+        Complain("restart: " + dropped + "\n")
+        return 1
+    }
+    discard io.WriteStdoutText("Restarting ush...\n")
+    if !askSessionEnd() {
+        discard linux.RemovePath(sentinel)
+        Complain("restart: cannot reach the session\n")
+        return 1
+    }
+    0
+}
+
+fn DeveloperArgumentsText(arguments texts.List) String {
+    var parts = texts.NewList()
+    var index = 0
+    while index < arguments.Len() {
+        parts.Append(texts.JSONText(arguments.At(index)))
+        index += 1
+    }
+    "[" + texts.Join(parts, ",") + "]"
+}
+
+fn ParseDeveloperArguments(source String) Option<texts.List> {
+    const parsed = json.Parse(source) else {
+        return .None
+    }
+    var items = match parsed {
+        Array(found): found
+        _: {
+            return .None
+        }
+    }
+    var arguments = texts.NewList()
+    var more = true
+    while more {
+        match items.PopFront() {
+            Some(item): match item {
+                Text(entry): arguments.Append(text.Copy(entry))
+                _: {
+                    return .None
+                }
+            }
+            None: {
+                more = false
+            }
+        }
+    }
+    .Some(arguments)
+}
+
+fn RunBecomeDeveloper(arguments texts.List) i32 {
+    if Variable("USH_PROFILE") == "dev" {
+        discard io.WriteStdoutText("Already in the developer shell (dsh).\n")
+        return 0
+    }
+    const sentinel = Variable("USH_DSH_FILE")
+    if sentinel == "" {
+        Complain("dsh: not supported in this session\n")
+        return 1
+    }
+    if !BrokerAvailable() {
+        Complain("dsh: broker not available\n")
+        return 1
+    }
+    var request = NewBrokerRequest("RequestDevShell")
+    request.Session = Variable("USH_SESSION_ID")
+    const confirmed = match CallBroker(request, PermissionMilliseconds()) {
+        Ok(response): response.Error == "" && response.Trusted
+        Err(reason): false
+    }
+    if !confirmed {
+        Complain("dsh: unavailable (not confirmed, or disabled/not enabled by policy)\n")
+        Complain("     if it is just disabled, on the host run:  ush dsh enable\n")
+        return 1
+    }
+    const dropped = dropSentinel(sentinel, DeveloperArgumentsText(arguments))
+    if dropped != "" {
+        Complain("dsh: " + dropped + "\n")
+        return 1
+    }
+    discard io.WriteStdoutText("Entering developer shell (dsh)...\n")
+    if !askSessionEnd() {
+        discard linux.RemovePath(sentinel)
+        Complain("dsh: cannot reach the session\n")
+        return 1
+    }
+    0
+}
+
+fn SessionWanted(path String) Option<String> {
+    if path == "" || !Exists(path) return .None
+    const content = fs.ReadTextSync(path, 1048576) else {
+        discard linux.RemovePath(path)
+        return .Some("")
+    }
+    discard linux.RemovePath(path)
+    .Some(content)
+}

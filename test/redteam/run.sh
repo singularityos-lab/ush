@@ -45,7 +45,7 @@ bad()   { printf '\033[1;31m[FAIL]\033[0m %s\n' "$*"; FAIL=$((FAIL+1)); FAILURES
 skip()  { printf '\033[1;33m[SKIP]\033[0m %s\n' "$*"; }
 
 note "building ush and ush-broker"
-( cd "$ROOT" && go build -o "$BIN/ush" ./cmd/ush && go build -o "$BIN/ush-broker" ./cmd/ush-broker ) \
+( cd "$ROOT" && "${FOUNDATION:-foundation}" build . -o "$BIN" ) \
   || { echo "build failed"; exit 1; }
 
 # run_scenario writes the guest's stdout+stderr to $GUESTOUT and the broker's

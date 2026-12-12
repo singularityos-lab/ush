@@ -1,0 +1,109 @@
+package ush
+
+import std.text
+import texts
+import ush.core
+
+fn pkgUsage() void {
+    core.Say(
+        "pkg - USH package runtime\n\n" + "USAGE:\n" +
+        "  pkg install [--one-time] <package...>   install package(s)\n" +
+        "  pkg remove <package...>                 remove package(s) from layer\n" +
+        "  pkg fix [--broken]                      repair broken dpkg state / dependencies\n" +
+        "  pkg burn <package...>                   destroy package layer\n" +
+        "  pkg diff                                show delta from base system\n" +
+        "  pkg inspect <package>                   show files, scripts, units, side effects\n" +
+        "  pkg freeze                              promote ephemeral layer to persistent\n" +
+        "  pkg list                                list installed packages\n" +
+        "  pkg compat [<package>]                  check package compatibility with USH\n" +
+        "  pkg env [list|add|remove] [<name>]      install a development environment " +
+        "(android, ios) on demand\n"
+    )
+}
+
+fn restOf(arguments texts.List) texts.List {
+    var rest = texts.NewList()
+    var index = 1
+    while index < arguments.Len() {
+        rest.Append(text.Copy(arguments.At(index)))
+        index += 1
+    }
+    rest
+}
+
+fn hasFlag(arguments texts.List, long String, short String) bool {
+    arguments.Contains(long) || arguments.Contains(short)
+}
+
+fn pkgCommands() texts.List {
+    texts.Fields("install i update remove rm fix burn diff inspect freeze list ls env")
+}
+
+fn pkgCommand(manager core.PkgManager, command String, rest texts.List) Result<void, String> {
+    if command == "install" || command == "i" return manager.Install(rest)
+    if command == "update" return manager.Update()
+    if command == "remove" || command == "rm" return manager.Remove(rest)
+    if command == "fix" && hasFlag(rest, "--broken", "-b") return manager.FixBroken()
+    if command == "fix" return manager.Fix()
+    if command == "burn" return manager.Burn(rest)
+    if command == "diff" return manager.Diff()
+    if command == "inspect" return manager.Inspect(rest.At(0))
+    if command == "freeze" return manager.Freeze()
+    if command == "env" return core.RunEnvironment(manager, rest)
+    manager.List()
+}
+
+// Checks one package, or the whole suite when none is given; a package
+// that is not installed ends with status 1.
+fn runCompat(manager core.PkgManager, rest texts.List) i32 {
+    if rest.Len() == 0 {
+        core.RunCompatSuite(manager)
+        return 0
+    }
+    match core.CheckPackage(manager, rest.At(0)) {
+        Ok(profile): {
+            core.Say(core.CompatReport(profile))
+            0
+        }
+        Err(why): {
+            core.Complain("pkg compat: " + why + "\n")
+            1
+        }
+    }
+}
+
+// Runs pkg as the Go shell's builtin did: a failure is printed as
+// `pkg: <reason>` and ends with status 1.
+fn RunPkg(arguments texts.List) i32 {
+    if arguments.Len() == 0 {
+        pkgUsage()
+        return 0
+    }
+    const manager = core.NewPkgManager(
+        core.Variable("USH_STORAGE_DIR"),
+        core.Variable("USH_SESSION_ID")
+    )
+    const command = arguments.At(0)
+    const rest = restOf(arguments)
+    if command == "help" || command == "--help" || command == "-h" {
+        pkgUsage()
+        return 0
+    }
+    if command == "inspect" && rest.Len() < 1 {
+        core.Complain("pkg inspect: specify a package\n")
+        return 1
+    }
+    if command == "compat" return runCompat(manager, rest)
+    if !pkgCommands().Contains(command) {
+        core.Complain("pkg: unknown command '" + command + "'. Use 'pkg help'.\n")
+        return 1
+    }
+    const done = pkgCommand(manager, command, rest)
+    match done {
+        Ok: 0
+        Err(why): {
+            core.Complain("pkg: " + why + "\n")
+            1
+        }
+    }
+}

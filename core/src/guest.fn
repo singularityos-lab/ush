@@ -155,7 +155,6 @@ fn GuestStartDirectory(home String, start String) String {
 
 fn RunShellStage(command String, profile Profile) i32 {
     discard linux.SetEnvironment(StageVariable(), "")
-    discard linux.SetEnvironment("SHELL", "/usr/bin/fnsh")
     if !profile.Developer && Exists("/run/ush/exec/ush-chown-shim.so") {
         discard linux.SetEnvironment("LD_PRELOAD", "/run/ush/exec/ush-chown-shim.so")
         discard linux.SetEnvironment("USH_PRELOAD_IDENTITY", "root")
@@ -181,25 +180,48 @@ fn RunShellStage(command String, profile Profile) i32 {
     }
     startJails()
     discard linux.SetEnvironment("USH_NOTIF_SOCK", "")
+    const shell = GuestShell()
+    discard linux.SetEnvironment("SHELL", shell)
     if !profile.Developer {
         ConfineGuest(Variable("HOME"), Variable("XDG_RUNTIME_DIR"), Variable("USH_STORAGE_DIR"))
     }
-    if command != "" return runCompactScript(command)
+    if command != "" return runGuestScript(shell, command)
     if !linux.IsTerminal(0) {
         const script = ReadStdinText()
         if script == "" return 0
-        return runCompactScript(script)
+        return runGuestScript(shell, script)
     }
-    const fnsh = linux.FindProgram("fnsh")
-    if fnsh == "" {
-        Complain("ush: fnsh is not installed\n")
+    if shell == "" {
+        Complain("ush: neither bash nor fnsh is installed\n")
         return 127
     }
     PrintBanner(profile)
+    const name = BaseName(shell)
     var vector = texts.NewList()
-    vector.Append("fnsh")
-    const failed = linux.Execute(fnsh, ArgumentVector(vector))
-    Complain("ush: cannot run fnsh: " + linux.Describe(failed) + "\n")
+    vector.Append(text.Copy(name))
+    const failed = linux.Execute(shell, ArgumentVector(vector))
+    Complain("ush: cannot run " + name + ": " + linux.Describe(failed) + "\n")
+    127
+}
+
+// The shell a guest opens: the bash staged for it, which runs programs and
+// scripts by name, or fnsh where no bash was staged.
+fn GuestShell() String {
+    const bash = linux.FindProgram("bash")
+    if bash != "" return bash
+    linux.FindProgram("fnsh")
+}
+
+// Runs a script in the guest shell, or in the compact interpreter when the
+// guest has no bash.
+fn runGuestScript(shell String, script String) i32 {
+    if !text.EndsWith(shell, "/bash") return runCompactScript(script)
+    var vector = texts.NewList()
+    vector.Append("bash")
+    vector.Append("-c")
+    vector.Append(text.Copy(script))
+    const failed = linux.Execute(shell, ArgumentVector(vector))
+    Complain("ush: cannot run bash: " + linux.Describe(failed) + "\n")
     127
 }
 

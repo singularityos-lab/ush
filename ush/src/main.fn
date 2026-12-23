@@ -76,7 +76,7 @@ fn noOpTool(invoked String) bool {
 }
 
 fn guestTool(invoked String) String {
-    if core.Variable("USH_GUEST_INIT") == "" return ""
+    if core.Variable("USH_GUEST_INIT") == "" || core.Stage() != "" return ""
     if invoked == "restart" return "restart"
     if invoked == "dsh" return "become-dsh"
     if invoked == "bwrap" return "bwrap"

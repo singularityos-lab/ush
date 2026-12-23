@@ -111,6 +111,39 @@ test "a C library dropped into the package root is removed" {
     discard fs.RemoveTree(base, 4096, 32)
 }
 
+test "libraries the image ships are never shadowed" {
+    const base = scratch("ush-core-sharedlibs")
+    discard fs.RemoveTree(base, 4096, 32)
+    const folder = base + "/usr/lib/x86_64-linux-gnu"
+    discard MakeTree(folder, 493)
+    const shared = sharedImageLibraries()
+    var index = 0
+    while index < shared.Len() {
+        discard linux.WriteWhole(folder + "/" + shared.At(index), bytes.FromText("x"))
+        index += 1
+    }
+    CleanupCoreLibsFromPkgroot(base)
+    index = 0
+    while index < shared.Len() {
+        const name = shared.At(index)
+        expect(Exists(folder + "/" + name) != Reachable("/usr/lib/" + name))
+        index += 1
+    }
+    discard fs.RemoveTree(base, 4096, 32)
+}
+
+test "the seeded bash finds its terminal library" {
+    const base = scratch("ush-core-libtinfo")
+    discard fs.RemoveTree(base, 4096, 32)
+    const from = base + "/tools/lib/" + Triplet()
+    discard MakeTree(from, 493)
+    discard linux.WriteWhole(from + "/libtinfo.so.6", bytes.FromText("x"))
+    seedTerminalLibrary(base + "/tools", base + "/usr")
+    const seeded = Exists(base + "/usr/lib/" + Triplet() + "/libtinfo.so.6")
+    expect(seeded != Reachable("/usr/lib/libtinfo.so.6"))
+    discard fs.RemoveTree(base, 4096, 32)
+}
+
 test "a filtered run reports how the program ended" {
     const yes = linux.FindProgram("true")
     const no = linux.FindProgram("false")

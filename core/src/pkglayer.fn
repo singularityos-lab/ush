@@ -281,11 +281,30 @@ fn seedBash(guest GuestFs, pkgUsr String) void {
     const source = bashIn(tools)
     if source == "" return
     if Exists("/usr/bin/bash") return
+    seedTerminalLibrary(tools, pkgUsr)
     const target = pkgUsr + "/bin/bash"
     if Exists(target) return
     discard MakeTree(pkgUsr + "/bin", 493)
     match linux.CopyFile(source, target, 493) {
         Ok: LogInfo("fs: seeded bash into pkgroot", texts.NewList())
+        Err(error): {}
+    }
+}
+
+// Gives the seeded bash the terminal library it links, which the image does
+// not carry.
+fn seedTerminalLibrary(tools String, pkgUsr String) void {
+    const name = "libtinfo.so.6"
+    if Reachable("/usr/lib/" + name) return
+    const folder = pkgUsr + "/lib/" + Triplet()
+    if Exists(folder + "/" + name) return
+    var source = tools + "/lib/" + Triplet() + "/" + name
+    if !Reachable(source) {
+        source = tools + "/usr/lib/" + Triplet() + "/" + name
+    }
+    if !Reachable(source) || !MakeTree(folder, 493) return
+    match linux.CopyFile(source, folder + "/" + name, 420) {
+        Ok: LogInfo("fs: seeded libtinfo into pkgroot", texts.NewList())
         Err(error): {}
     }
 }

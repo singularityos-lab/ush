@@ -289,8 +289,29 @@ fn globName(name String, pattern String) bool {
 }
 
 // Lists the runtime libraries the image's own C library and compiler
-// runtime provide; a Debian copy of any of them would shadow the image's.
+// runtime provide, plus the shared ones the image carries itself; a Debian
+// copy of any of them would shadow the image's.
 fn HostRuntimeLibraries() texts.List {
+    var libraries = cRuntimeLibraries()
+    const shared = sharedImageLibraries()
+    var index = 0
+    while index < shared.Len() {
+        if Reachable("/usr/lib/" + shared.At(index)) {
+            libraries.Append(shared.At(index))
+        }
+        index += 1
+    }
+    libraries
+}
+
+// Libraries the image's own programs need at least as new as the image
+// ships them. Debian's older copies lack symbol versions those programs ask
+// for, while Debian programs run on the newer ones.
+fn sharedImageLibraries() texts.List {
+    texts.Fields("libstdc++.so.6 libcrypto.so.3 libssl.so.3 liblzma.so.5")
+}
+
+fn cRuntimeLibraries() texts.List {
     texts.Fields(
         "libc.so.6 libm.so.6 libmvec.so.1 libpthread.so.0 libdl.so.2 " +
         "librt.so.1 libresolv.so.2 libutil.so.1 libanl.so.1 " +

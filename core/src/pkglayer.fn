@@ -372,36 +372,81 @@ fn programIn(tree String, name String) String {
     ""
 }
 
+// Moves the package programs the image also ships aside, and brings back the
+// ones set aside that the image does not ship. Inside a guest /usr/bin already
+// shows the packages themselves, so there is no image to compare with.
 fn unshadowImageBinaries(pkgroot String, pkgUsr String) void {
     const folders = texts.Fields("bin sbin")
     var at = 0
     while at < folders.Len() {
         const folder = folders.At(at)
         at += 1
-        if IsLink(pkgUsr + "/" + folder) continue
-        const names = Names(pkgUsr + "/" + folder)
-        var index = 0
-        while index < names.Len() {
-            const name = names.At(index)
-            index += 1
-            if text.StartsWith(name, "perl") || text.StartsWith(name, "debconf") {
-                continue
-            }
-            if name == "sh" continue
-            if !Exists("/usr/" + folder + "/" + name) continue
-            const aside = pkgroot + "/.shadowed/usr/" + folder
-            if !MakeTree(aside, 493) return
-            const moved = linux.Rename(pkgUsr + "/" + folder + "/" + name, aside + "/" + name)
-            match moved {
-                Ok: LogInfo(
-                    "fs: package file shadowed the image, moved aside",
-                    Fields("file\0/usr/" + folder + "/" + name)
-                )
-                Err(error): LogWarn(
-                    "fs: cannot move aside a package file that shadows the image",
-                    Fields("file\0/usr/" + folder + "/" + name)
-                )
-            }
+        const image = "/usr/" + folder
+        if IsLink(pkgUsr + "/" + folder) || overlaidFolder(image) continue
+        const aside = pkgroot + "/.shadowed/usr/" + folder
+        setAsideImagePrograms(image, pkgUsr + "/" + folder, aside)
+        bringBackPrograms(image, pkgUsr + "/" + folder, aside)
+    }
+}
+
+fn overlaidFolder(path String) bool {
+    const content = fs.ReadTextSync("/proc/self/mountinfo", 16777216) else {
+        return false
+    }
+    overlayMounted(texts.Lines(content), path)
+}
+
+fn overlayMounted(lines texts.List, path String) bool {
+    var index = 0
+    while index < lines.Len() {
+        const entry = ParseMountLine(lines.At(index))
+        index += 1
+        if !entry.Valid || entry.Point != path continue
+        if entry.Kind == "overlay" || entry.Kind == "fuse.fuse-overlayfs" return true
+    }
+    false
+}
+
+fn setAsideImagePrograms(image String, programs String, aside String) void {
+    const names = Names(programs)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if text.StartsWith(name, "perl") || text.StartsWith(name, "debconf") continue
+        if name == "sh" || !Exists(image + "/" + name) continue
+        if !MakeTree(aside, 493) return
+        const moved = linux.Rename(programs + "/" + name, aside + "/" + name)
+        match moved {
+            Ok: LogInfo(
+                "fs: package file shadowed the image, moved aside",
+                Fields("file\0" + image + "/" + name)
+            )
+            Err(error): LogWarn(
+                "fs: cannot move aside a package file that shadows the image",
+                Fields("file\0" + image + "/" + name)
+            )
+        }
+    }
+}
+
+fn bringBackPrograms(image String, programs String, aside String) void {
+    const names = Names(aside)
+    var index = 0
+    while index < names.Len() {
+        const name = names.At(index)
+        index += 1
+        if Exists(image + "/" + name) || Exists(programs + "/" + name) continue
+        const moved = linux.Rename(aside + "/" + name, programs + "/" + name)
+        match moved {
+            Ok: LogInfo(
+                "fs: package file the image does not ship brought back",
+                Fields("file\0" + image + "/" + name)
+            )
+            Err(error): LogWarn(
+                "fs: cannot bring back a package file",
+                Fields("file\0" + image + "/" + name)
+            )
         }
     }
 }

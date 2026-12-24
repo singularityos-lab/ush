@@ -132,6 +132,40 @@ test "libraries the image ships are never shadowed" {
     discard fs.RemoveTree(base, 4096, 32)
 }
 
+test "package programs the image ships are set aside and the others come back" {
+    const base = scratch("ush-core-unshadow")
+    discard fs.RemoveTree(base, 4096, 32)
+    const image = base + "/image"
+    const programs = base + "/usr/bin"
+    const aside = base + "/.shadowed/usr/bin"
+    discard MakeTree(image, 493)
+    discard MakeTree(programs, 493)
+    discard MakeTree(aside, 493)
+    discard linux.WriteWhole(image + "/tar", bytes.FromText("image"))
+    discard linux.WriteWhole(image + "/sed", bytes.FromText("image"))
+    discard linux.WriteWhole(programs + "/tar", bytes.FromText("package"))
+    discard linux.WriteWhole(programs + "/make", bytes.FromText("package"))
+    discard linux.WriteWhole(aside + "/sed", bytes.FromText("package"))
+    discard linux.WriteWhole(aside + "/make", bytes.FromText("older"))
+    discard linux.SymbolicLink("gcc-12", aside + "/gcc")
+    setAsideImagePrograms(image, programs, aside)
+    bringBackPrograms(image, programs, aside)
+    expect(!Exists(programs + "/tar") && Exists(aside + "/tar"))
+    expect(!Exists(programs + "/sed") && Exists(aside + "/sed"))
+    expect(Exists(programs + "/make") && Exists(aside + "/make"))
+    expect(IsLink(programs + "/gcc") && !Exists(aside + "/gcc"))
+    discard fs.RemoveTree(base, 4096, 32)
+}
+
+test "a folder under an overlay is not taken for the image" {
+    var lines = texts.NewList()
+    lines.Append("30 25 253:0 / / ro - erofs /dev/mapper/vroot ro")
+    lines.Append("40 30 0:50 / /usr/bin rw - fuse.fuse-overlayfs fuse-overlayfs rw")
+    expect(overlayMounted(lines, "/usr/bin"))
+    expect(!overlayMounted(lines, "/usr/sbin"))
+    expect(!overlayMounted(lines, "/"))
+}
+
 test "the seeded bash finds its terminal library" {
     const base = scratch("ush-core-libtinfo")
     discard fs.RemoveTree(base, 4096, 32)

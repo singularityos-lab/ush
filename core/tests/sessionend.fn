@@ -20,11 +20,11 @@ test "developer arguments survive the sentinel" {
     }
 }
 
-fn askedInit(ready i32) i32 {
+fn askedInit(ready i32, seconds String) i32 {
     const watch = linux.WatchSignals("10 17") else {
         return 50
     }
-    const shell = linux.Start(linux.NewProgram("/usr/bin/sleep", "sleep\0" + "30\0")) else {
+    const shell = linux.Start(linux.NewProgram("/usr/bin/sleep", "sleep\0" + seconds + "\0")) else {
         return 51
     }
     discard linux.WriteAll(ready, bytes.FromText("r"))
@@ -41,7 +41,7 @@ test "an init asked to end the session stops the shell and reports success" {
     }
     if init == 0 {
         linux.CloseDescriptor(ready.Reader)
-        linux.ExitNow(askedInit(ready.Writer))
+        linux.ExitNow(askedInit(ready.Writer, "30"))
     }
     linux.CloseDescriptor(ready.Writer)
     const told = linux.ReadSome(ready.Reader, 1) else {
@@ -61,4 +61,33 @@ test "an init asked to end the session stops the shell and reports success" {
     }
     expect(ended.Code == 0)
     expect(linux.MonotonicMicroseconds() - started < 10000000)
+}
+
+test "an init stopped and continued leaves its shell running" {
+    const ready = linux.Pipe() else {
+        panic("cannot open a pipe")
+    }
+    const init = linux.Fork() else {
+        panic("cannot fork")
+    }
+    if init == 0 {
+        linux.CloseDescriptor(ready.Reader)
+        linux.ExitNow(askedInit(ready.Writer, "2"))
+    }
+    linux.CloseDescriptor(ready.Writer)
+    const told = linux.ReadSome(ready.Reader, 1) else {
+        panic("the init did not start the shell")
+    }
+    const size = told.Len() else {
+        panic("no length")
+    }
+    expect(size == 1)
+    linux.Pause(300)
+    discard linux.Signal(init, 19)
+    linux.Pause(100)
+    discard linux.Signal(init, 18)
+    const ended = linux.WaitFor(init) else {
+        panic("cannot wait")
+    }
+    expect(ended.Code == 0 && ended.Signal == 0)
 }

@@ -115,7 +115,7 @@ fn SuperviseUntilAsked(shell i32, watch i32) i32 {
             return Supervise(shell)
         }
         if ready.TimedOut {
-            discard linux.Signal(shell, 9)
+            if asked { discard linux.Signal(shell, 9) }
             continue
         }
         asked = askedToEnd(shell, watch, asked)

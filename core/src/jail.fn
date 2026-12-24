@@ -407,9 +407,18 @@ fn serveJail(connection i32) i32 {
 }
 
 fn serveJails(listening i32) i32 {
+    const poller = linux.NewPoller() else error {
+        return 1
+    }
+    discard poller.Watch(listening, 1)
     var workers = texts.NewList()
     while true {
         reapWorkers(&workers)
+        const wait i64 = if workers.Len() == 0 { -1 } else { 1000 }
+        const ready = poller.Wait(wait) else error {
+            return 1
+        }
+        if ready.TimedOut continue
         const accepted = linux.Accept(listening) else error {
             if linux.NothingYet(error) continue
             return 1

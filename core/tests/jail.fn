@@ -144,3 +144,23 @@ test "an app run in a jail sees only what its profile grants" {
         panic("jail guest ended with " + format.I32(ended.Code) + " signal " + signal)
     }
 }
+
+test "the jail launcher rests while nobody asks for an app" {
+    const base = Variable("TMPDIR") + "/rest-" + format.U64(linux.MonotonicMicroseconds())
+    const guest = linux.Fork() else {
+        panic("cannot fork")
+    }
+    if guest == 0 {
+        const started = StartJailLauncher(JailSocketPath(base, "t"))
+        if started != "" { linux.ExitNow(1) }
+        linux.Pause(3000)
+        linux.ExitNow(0)
+    }
+    linux.Pause(1500)
+    expect(Descendants(guest).Len() == 1)
+    expect(guardCpu(guest, "") < 300000)
+    const ended = linux.WaitFor(guest) else {
+        panic("cannot wait")
+    }
+    expect(ended.Code == 0 && ended.Signal == 0)
+}

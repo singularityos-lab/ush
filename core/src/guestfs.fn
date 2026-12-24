@@ -209,6 +209,9 @@ fn guestEtc(guest GuestFs) String {
         if !IsDirectory("/etc/" + name) continue
         CopyEntry("/etc/" + name, etc + "/" + name)
     }
+    if EnsureDebianSources(etc + "/apt") {
+        discard linux.WriteWhole(etc + "/apt/.stale-lists", bytes.FromText(""))
+    }
     ""
 }
 
@@ -261,14 +264,24 @@ fn guestVar(guest GuestFs) String {
     const target = guest.at("/var")
     if overlayOnto(guest.LayerDir + "/persistent/var", "/var", target) {
         ensureVarWritable(target)
+        forgetStaleLists(guest)
         bindLiveVar(target)
         return ""
     }
     const made = mountTmpfs(target, "mode=755")
     if made != "" return made
     seedVarFallback(target)
+    forgetStaleLists(guest)
     bindLiveVar(target)
     ""
+}
+
+// Drops the lists fetched from sources the etc step replaced.
+fn forgetStaleLists(guest GuestFs) void {
+    const mark = guest.at("/etc/apt/.stale-lists")
+    if !Exists(mark) return
+    ForgetAptLists(guest.at("/var"))
+    discard linux.RemovePath(mark)
 }
 
 fn bindLiveVar(target String) void {

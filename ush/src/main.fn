@@ -65,6 +65,10 @@ fn runTool(tool String, arguments texts.List) i32 {
     if tool == "become-dsh" return core.RunBecomeDeveloper(arguments)
     if tool == "--bake-tools" return bakeTools(arguments)
     if tool == "pkg" return RunPkg(arguments)
+    if tool == "outside" {
+        core.Complain(core.BaseName(linux.InvokedAs()) + ": only works inside ush or dsh\n")
+        return 1
+    }
     if tool == "builtin" {
         return core.RunGuestBuiltin(core.BaseName(linux.InvokedAs()), arguments)
     }
@@ -75,11 +79,17 @@ fn noOpTool(invoked String) bool {
     core.IsNoOpTool(invoked)
 }
 
+// The guest tool a name stands for. Started outside a guest, or in one whose
+// environment was cleared, a guest tool must never open another session.
 fn guestTool(invoked String) String {
-    if core.Variable("USH_GUEST_INIT") == "" || core.Stage() != "" return ""
+    if core.Stage() != "" return ""
+    if invoked == "bwrap" return "bwrap"
+    const guestOnly = invoked == "restart" || invoked == "pkg" || core.IsGuestBuiltin(invoked)
+    if core.Variable("USH_GUEST_INIT") == "" {
+        return if guestOnly { "outside" } else { "" }
+    }
     if invoked == "restart" return "restart"
     if invoked == "dsh" return "become-dsh"
-    if invoked == "bwrap" return "bwrap"
     if invoked == "pkg" return "pkg"
     if core.IsGuestBuiltin(invoked) return "builtin"
     ""

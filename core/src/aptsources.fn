@@ -1,0 +1,127 @@
+package ush.core
+
+import linux
+import std.bytes
+import std.fs
+import std.text
+import texts
+
+fn aptKeyring() String {
+    ExecDir() + "/keyrings/debian-archive-keyring.gpg"
+}
+
+// The package sources of the guest: the Debian release its apt, gpgv and
+// staged keyring belong to, every line checked against that keyring.
+fn DebianSources() String {
+    const signed = "deb [signed-by=" + aptKeyring() + "] "
+    const parts = " main contrib non-free non-free-firmware\n"
+    signed + "http://deb.debian.org/debian/ bookworm" + parts +
+        signed + "http://security.debian.org/debian-security bookworm-security" + parts
+}
+
+// Gives the guest usable package sources in its apt folder and removes the
+// ones that came from the host: any other source, and settings apt reads
+// before the options ush passes. A host without Debian has no sources at all.
+// Tells whether sources that were there got replaced, so lists fetched from
+// them are stale.
+fn EnsureDebianSources(apt String) bool {
+    discard MakeTree(apt, 493)
+    const purged = emptyAptFolder(apt + "/sources.list.d")
+    discard emptyAptFolder(apt + "/apt.conf.d")
+    discard MakeTree(apt + "/apt.conf.d", 493)
+    const list = apt + "/sources.list"
+    var before = ""
+    match fs.ReadTextSync(list, 1048576) {
+        Ok(content): {
+            before = content
+        }
+        Err(error): {
+            discard error
+        }
+    }
+    if SourcesVerified(before) return purged
+    const foreign = sourceLines(before).Len() > 0
+    if foreign {
+        LogWarn("fs: replacing unverified apt sources.list", texts.NewList())
+    }
+    discard linux.RemovePath(list)
+    match linux.WriteWhole(list, bytes.FromText(DebianSources())) {
+        Ok: {}
+        Err(error): {
+            var fields = texts.NewList()
+            fields.Append("err")
+            fields.Append(linux.Describe(error))
+            LogWarn("fs: unable to create Debian sources.list", fields)
+        }
+    }
+    purged || foreign
+}
+
+// Forgets the package lists kept in a guest /var.
+fn ForgetAptLists(root String) void {
+    const folder = root + "/lib/apt/lists"
+    const names = Names(folder)
+    var index = 0
+    while index < names.Len() {
+        const path = folder + "/" + names.At(index)
+        index += 1
+        if IsDirectory(path) continue
+        discard linux.RemovePath(path)
+    }
+}
+
+// Empties a folder; a file that cannot be removed is left without content.
+fn emptyAptFolder(folder String) bool {
+    const names = Names(folder)
+    var index = 0
+    while index < names.Len() {
+        const path = folder + "/" + names.At(index)
+        index += 1
+        if IsDirectory(path) && !IsLink(path) {
+            discard fs.RemoveTree(path, 64, 2)
+        } else {
+            discard linux.RemovePath(path)
+        }
+        if !Exists(path) || IsDirectory(path) continue
+        discard linux.WriteWhole(path, bytes.FromText(""))
+    }
+    names.Len() > 0
+}
+
+fn sourceLines(content String) texts.List {
+    var found = texts.NewList()
+    const lines = texts.Lines(content)
+    var index = 0
+    while index < lines.Len() {
+        const line = texts.Trim(lines.At(index))
+        index += 1
+        const words = texts.Fields(line)
+        if words.Len() == 0 continue
+        const kind = words.At(0)
+        if kind != "deb" && kind != "deb-src" && !text.StartsWith(kind, "deb[") && !text.StartsWith(kind, "deb-src[") continue
+        found.Append($line)
+    }
+    found
+}
+
+// Tells whether a sources.list names at least one source and checks every one
+// against the staged keyring and nothing else.
+fn SourcesVerified(content String) bool {
+    const lines = sourceLines(content)
+    var index = 0
+    while index < lines.Len() {
+        if !sourceVerified(lines.At(index)) return false
+        index += 1
+    }
+    lines.Len() > 0
+}
+
+// Accepts a line whose only option is signed-by with the staged keyring: any
+// other option could weaken the check.
+fn sourceVerified(line String) bool {
+    const opened = texts.Cut(line, "[")
+    if !opened.Found return false
+    const closed = texts.Cut(opened.After, "]")
+    if !closed.Found return false
+    texts.Trim(closed.Before) == "signed-by=" + aptKeyring()
+}

@@ -1,0 +1,21 @@
+package ush.core
+
+import std.text
+import texts
+
+test "the sources ush writes are the ones it accepts" {
+    expect(SourcesVerified(DebianSources()))
+    expect(texts.Lines(texts.Trim(DebianSources())).Len() == 2)
+}
+
+test "sources that skip the staged keyring are refused" {
+    const ours = "signed-by=/run/ush/exec/keyrings/debian-archive-keyring.gpg"
+    expect(!SourcesVerified(""))
+    expect(!SourcesVerified("# deb [" + ours + "] http://deb.debian.org/debian bookworm main\n"))
+    expect(!SourcesVerified("deb http://deb.debian.org/debian bookworm main\n"))
+    expect(!SourcesVerified("deb [trusted=yes] http://example.org x main\n"))
+    expect(!SourcesVerified("deb [" + ours + " Trusted=yes] http://example.org x main\n"))
+    expect(!SourcesVerified("deb [" + ours + ",/tmp/other.gpg] http://example.org x main\n"))
+    expect(!SourcesVerified(DebianSources() + "deb http://example.org x main\n"))
+    expect(!SourcesVerified(DebianSources() + "deb\thttp://example.org x main\n"))
+}

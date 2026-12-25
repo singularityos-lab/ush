@@ -132,7 +132,8 @@ fn RequiredPackages() texts.List {
         "libgcc-s1 g/gcc-12 liblz4-1 l/lz4 libzstd1 z/zstd " +
         "liblzma5 x/xz-utils libbz2-1.0 b/bzip2 libxxhash0 x/xxhash " +
         "libsystemd0 s/systemd libmd0 libm/libmd " +
-        "libselinux1 libs/libselinux tar t/tar libacl1 a/acl " +
+        "libselinux1 libs/libselinux libseccomp2 libs/libseccomp " +
+        "tar t/tar libacl1 a/acl " +
         "gpgv g/gpgv debian-archive-keyring d/debian-archive-keyring " +
         "bash b/bash libtinfo6 n/ncurses dash d/dash perl-base p/perl " +
         "debconf d/debconf libcrypt1 libx/libxcrypt libc-bin g/glibc"

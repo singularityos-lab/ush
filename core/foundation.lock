@@ -1,7 +1,7 @@
 format foundation.lock/v1
 root ush.core 0.2.0
 target linux
-package compress 0.1.0 sha256:0aa13b6517e4a642a8f3f54f7febf3bd6b32179d552dc78193a801be10881b14 registry foundation
+package compress 0.1.1 sha256:6acb176901e205b33c1b4a9e8a747e9a5be583e0b5bfb7117393c45f5367e8ab registry foundation
 package crypto 0.1.6 sha256:af394b949e7ef9a2b733c315a0b6885c4975d648450dcf87ee28ace3735d3842 registry foundation
 package download 0.1.5 sha256:cbe158093005ad2f8c86e1e79f60b0252a39a3e54785763603fe708bb00589f0 registry foundation
 package flate 0.1.1 sha256:f670de26aafe0de584df875ce61570b9b48595ad9c57fe83b0854ea620362630 registry foundation

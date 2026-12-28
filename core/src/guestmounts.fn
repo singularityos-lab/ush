@@ -208,6 +208,31 @@ fn bindAbsoluteWayland(guest GuestFs) void {
     discard Bind(socket, target, false)
 }
 
+// The socket of a local X11 display such as ":0" or ":1.0", or "".
+fn x11Socket(display String) String {
+    if !text.StartsWith(display, ":") return ""
+    const halves = texts.Cut(texts.Slice(display, 1, text.ByteLen(display)), ".")
+    const number = text.Copy(halves.Before)
+    if number == "" return ""
+    var at u64 = 0
+    while at < text.ByteLen(number) {
+        const digit = texts.ByteAt(number, at)
+        if digit < 48 || digit > 57 return ""
+        at += 1
+    }
+    "/tmp/.X11-unix/X" + number
+}
+
+// Binds the socket of the X11 display, for programs that do not speak Wayland.
+fn bindX11(guest GuestFs) void {
+    const socket = x11Socket(Variable("DISPLAY"))
+    if socket == "" || kindOf(socket) != 49152 return
+    const target = guest.at(socket)
+    if !MakeTree(DirName(target), 1023) return
+    if !Touch(target) return
+    discard Bind(socket, target, false)
+}
+
 // Exposes /tmp/leafs-pasted into the guest so pasted clipboard files remain
 // reachable across the mount namespace boundary.
 fn bindPastedFiles(guest GuestFs) void {

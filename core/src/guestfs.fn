@@ -78,6 +78,7 @@ fn guestLateStep(guest GuestFs, step String) String {
     if step == "runtime" return guestRuntime(guest)
     if step == "wayland" {
         bindAbsoluteWayland(guest)
+        bindX11(guest)
         return ""
     }
     if step == "pasted" {

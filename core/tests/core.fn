@@ -315,3 +315,10 @@ test "package paths lead the search order" {
     expect(libraries.Len() == 4)
     expect(libraries.At(0) == "/p/usr/lib/" + Triplet() && libraries.At(3) == "/p/lib")
 }
+
+test "the X11 socket comes from a local display" {
+    expect(x11Socket(":0") == "/tmp/.X11-unix/X0")
+    expect(x11Socket(":12.0") == "/tmp/.X11-unix/X12")
+    expect(x11Socket("") == "" && x11Socket(":") == "")
+    expect(x11Socket("host:0") == "" && x11Socket(":../0") == "")
+}

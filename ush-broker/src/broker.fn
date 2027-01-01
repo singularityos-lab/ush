@@ -381,6 +381,16 @@ struct Broker {
                 "developer environment (dsh)?\n\nIt unlocks containers (podman/distrobox), " +
                 "builds and an open network. It is NOT a security sandbox: code you run there " +
                 "has a real developer machine on your account.")
+            if request.Detail != "" {
+                const body = DeveloperListBody(texts.Split(request.Detail, 10)) else {
+                    self.Answer(reply, core.FailureResponse("too much to show in one question"))
+                    return true
+                }
+                const job = self.open("", confirmDialog("USH - Open developer environment", body))
+                self.wait(job, reply, request, ParseOrigin(""), peer, none)
+                self.advance(job)
+                return true
+            }
             dialog.Kind = .DeveloperShell
             dialog.Category = "devshell"
             dialog.Resource = "developer environment"

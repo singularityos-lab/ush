@@ -134,6 +134,41 @@ fn RunBecomeDeveloper(arguments texts.List) i32 {
     0
 }
 
+// Asks once for the developer environment on behalf of a program of the host
+// that is about to open it more than once. Every argument says what one of
+// those shells will run. Returns 0 when the user agrees, 1 when they do not
+// and 3 when the developer shell is not enabled.
+fn RunConfirmDeveloper(arguments texts.List) i32 {
+    if arguments.Len() == 0 {
+        Complain("dsh: nothing to confirm\n")
+        return 2
+    }
+    if !EnsureBroker() {
+        Complain("dsh: broker not available\n")
+        return 1
+    }
+    const status = CallBroker(NewBrokerRequest("DevShellStatus"), PermissionMilliseconds()) else why {
+        Complain("dsh: " + why + "\n")
+        return 1
+    }
+    if !status.Enabled {
+        Complain("dsh: developer shell is not enabled.\n")
+        return 3
+    }
+    var request = NewBrokerRequest("RequestDevShell")
+    request.Detail = texts.Join(arguments, "\n")
+    const answer = CallBroker(request, PermissionMilliseconds()) else why {
+        Complain("dsh: " + why + "\n")
+        return 1
+    }
+    if answer.Error != "" {
+        Complain("dsh: " + answer.Error + "\n")
+        return 1
+    }
+    if answer.Trusted return 0
+    1
+}
+
 fn SessionWanted(path String) Option<String> {
     if path == "" || !Exists(path) return .None
     const content = fs.ReadTextSync(path, 1048576) else {

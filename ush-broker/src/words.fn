@@ -1,5 +1,6 @@
 package ush.broker
 
+import std.format
 import std.text
 import texts
 
@@ -25,6 +26,35 @@ fn DialogSafe(value String) String {
         cut -= 1
     }
     texts.Slice(trimmed, 0, cut) + "..."
+}
+
+// The question for several developer shells at once. Every line is shown whole:
+// a list that is too long gives nothing, so that no command stays hidden.
+fn DeveloperListBody(entries texts.List) Option<String> {
+    if entries.Len() == 0 || entries.Len() > 12 return .None
+    var lines = texts.NewList()
+    var index = 0
+    while index < entries.Len() {
+        const entry = entries.At(index)
+        index += 1
+        if text.ByteLen(entry) > 256 return .None
+        const shown = DialogSafe(entry)
+        if shown == "" return .None
+        lines.Append($shown)
+    }
+    const count = if lines.Len() == 1 { "one developer environment" } else {
+        format.I32(lines.Len()) + " developer environments"
+    }
+    .Some("Open " + count + " (dsh)?\n\n" + texts.Join(lines, "\n") +
+        "\n\nThis answer covers all of them. They unlock containers, builds and an open " +
+        "network. They are NOT a security sandbox: code you run there has a real developer " +
+        "machine on your account.")
+}
+
+// zenity reads its text as markup, where a command may hold & or <.
+fn markupSafe(value String) String {
+    const ampersands = texts.Replace(value, "&", "&amp;")
+    texts.Replace(texts.Replace(ampersands, "<", "&lt;"), ">", "&gt;")
 }
 
 struct Origin {
